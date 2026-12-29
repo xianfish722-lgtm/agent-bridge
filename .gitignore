@@ -1,0 +1,32 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python caches & build outputs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Test & coverage caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local exported reports & temporary DB files
+*.db
+*.db-wal
+*.db-shm
+*.lock
+report*.html
+bridge-report*.html
+dashboard*.html
+audit*.jsonl
+
+# Editor / OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

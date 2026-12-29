@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-bridge"
+version = "0.2.0"
+description = "Windows-native thin Codex MCP bridge and tightened agy-mcp launcher with recursion/concurrency guards, SQLite WAL audit, lease-safe GC, and local dashboard."
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.0.0",
+    "agy-mcp>=0.1.9,<0.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+agent-bridge-codex = "agent_bridge.codex_mcp:main"
+agent-bridge-agy = "agent_bridge.agy_launcher:main"
+agent-bridge = "agent_bridge.cli:main"
+bridge-gc = "agent_bridge.cli:main_gc"
+bridge-dashboard = "agent_bridge.cli:main_dashboard"
+
+[tool.setuptools.packages.find]
+where = ["src"]
