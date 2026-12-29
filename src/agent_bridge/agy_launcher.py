@@ -9,7 +9,7 @@ Applies six clean runtime hardening layers without modifying upstream `agy-mcp` 
    `CROSS_AGENT_DEPTH=1` into every child `agy.exe` process.
 4. Phase 1 vs Phase 2A write isolation:
    - ALWAYS removes mutating admin MCP tools (`agy_install_skill`, `agy_purge`).
-   - ALWAYS forces `--sandbox` on child `agy.exe`.
+   - Requires a verified Agy backend and enforces `--sandbox` and the protected `--mode`.
    - Phase 1 (`AGENT_BRIDGE_ENABLE_WRITE=0`): rejects `execute`/`allow_write`, forces `--mode plan`.
    - Phase 2A (`AGENT_BRIDGE_ENABLE_WRITE=1`): unlocks `mode="execute"` + `allow_write=True` ONLY
      inside a Git repository with MANDATORY `worktree=True` (explicit `worktree=False` rejected),
@@ -32,6 +32,7 @@ import os
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +50,15 @@ from agent_bridge.guards import (
     get_max_concurrency,
     is_write_enabled,
     next_recursion_depth,
+    redact_sensitive_text,
+)
+from agent_bridge.owned_process import (
+    OwnedProcess,
+    ProcessOwnershipError,
+    supports_full_tree_ownership,
 )
 from agent_bridge.sessions import (
+    SessionStoreError,
     authorize_and_acquire_bridge_session,
     list_bridge_sessions,
     make_label_hint,
@@ -64,6 +72,7 @@ from agent_bridge.worktree import (
     get_git_common_dir,
     get_git_root,
     get_head_commit,
+    has_reparse_point_in_chain,
     list_worktree_changed_files_readonly,
 )
 
@@ -74,12 +83,37 @@ _SHARED_CAP: int = 2
 _SHARED_SLOTS: threading.Semaphore = threading.Semaphore(2)
 
 _AUDIT_LOCK = threading.RLock()
-_WORKTREE_HANDLES_BY_PATH: dict[str, dict[str, Any]] = {}
 _SYNC_TOOL_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "agent_bridge_agy_sync_ctx",
     default=None,
 )
 _TLS = threading.local()
+
+
+@dataclass
+class _AgyRunScope:
+    job_id: str | None = None
+    requested_sid: str | None = None
+    session_use_token: str | None = None
+    worktree_meta: dict[str, Any] | None = None
+    child: _OwnedAgyChild | None = None
+    process_exit_verified: bool = True
+    interruption: str | None = None
+    registration_error: str | None = None
+
+
+_AGY_RUN_SCOPE: contextvars.ContextVar[_AgyRunScope | None] = contextvars.ContextVar(
+    "agent_bridge_agy_run_scope", default=None,
+)
+
+
+def _release_agy_scope_session(scope: _AgyRunScope) -> None:
+    if scope.session_use_token and scope.requested_sid:
+        release_bridge_session_use(
+            "agy", scope.requested_sid, scope.session_use_token,
+            uncertain_exit=not scope.process_exit_verified,
+        )
+        scope.session_use_token = None
 
 
 def get_shared_slots() -> threading.Semaphore:
@@ -107,20 +141,120 @@ class _DevNullSubprocessProxy:
     causes child `git` / CLI probe subprocesses to block until timeout.
     """
 
-    def __init__(self, real_module: Any) -> None:
+    def __init__(self, real_module: Any, *, check_help: bool = False) -> None:
         self._real = real_module
+        self._check_help = check_help
 
     def run(self, *args: Any, **kwargs: Any) -> Any:
         if "stdin" not in kwargs and "input" not in kwargs:
             kwargs["stdin"] = self._real.DEVNULL
+        # Upstream treats any --help output as evidence, even from a failed probe.
+        if self._check_help and args and args[0][-1:] == ["--help"]:
+            kwargs["check"] = True
         return self._real.run(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
 
 
+class _OwnedAgyChild:
+    """Keep Agy's wait loop, but reap its owned descendants before pipe drains join."""
+
+    def __init__(self, process: Any) -> None:
+        self._process = process
+        self._checked_after_root_exit = False
+        self._verified = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._process, name)
+
+    def verify_tree_exit(self) -> bool:
+        if not self._verified:
+            try:
+                self._verified = self._process.tree_exited() or self._process.terminate_tree()
+            except Exception:  # noqa: BLE001 - absence of proof stays false
+                self._verified = False
+        return self._verified is True
+
+    def poll(self) -> int | None:
+        exit_code = self._process.poll()
+        if exit_code is not None and not self._checked_after_root_exit:
+            self._checked_after_root_exit = True
+            self.verify_tree_exit()
+        return exit_code
+
+    def close(self) -> None:
+        self._process.close_tree()
+
+
+def _launch_owned_agy_process(*args: Any, **kwargs: Any) -> Any:
+    return OwnedProcess(*args, **kwargs)
+
+
+class _AgySubprocessProxy(_DevNullSubprocessProxy):
+    def Popen(self, *args: Any, **kwargs: Any) -> _OwnedAgyChild:
+        scope = _AGY_RUN_SCOPE.get()
+        if scope is None:
+            raise RuntimeError("Agy process launch requires an active execution scope")
+        if scope.child is not None:
+            raise RuntimeError("Agy execution scope already owns a process")
+        try:
+            proc = _launch_owned_agy_process(*args, **kwargs)
+        except ProcessOwnershipError:
+            scope.process_exit_verified = False
+            raise
+        scope.process_exit_verified = False
+        scope.child = _OwnedAgyChild(proc)
+        return scope.child
+
+
 def _is_write_request(request: Any) -> bool:
     return getattr(request, "mode", None) == "execute" and bool(getattr(request, "allow_write", False))
+
+
+_INTERRUPTED_AGY_RESULTS = {
+    "cancelled": ("cancelled", "cancelled", "Agy job cancelled"),
+    "timed_out": ("failed", "timeout", "Agy job timed out"),
+}
+_UNCERTAIN_AGY_EXIT = "Agy process tree exit could not be verified"
+_AGY_LEASE_UPDATE_FAILED = "Agy worktree lease could not be safely finalized. The worktree was retained"
+_AGY_SETTLEMENT_FAILED = "Agy invocation could not be safely finalized"
+
+
+def _join_agy_errors(*errors: str | None) -> str | None:
+    return ". ".join(error for error in errors if error) or None
+
+
+def _agy_scope_failure(scope: _AgyRunScope) -> tuple[str | None, str | None]:
+    if not scope.process_exit_verified:
+        return "uncertain_exit", _UNCERTAIN_AGY_EXIT
+    if scope.registration_error:
+        return "session_registration_failed", scope.registration_error
+    return None, None
+
+
+def _persist_agy_job(store: Any, record: Any) -> None:
+    # On Windows a concurrent status read can briefly prevent atomic replacement of meta.json.
+    for attempt in range(5):
+        try:
+            store.update_job(record)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def _adapter_interruption(result: Any) -> str | None:
+    """agy-mcp 0.1.9 exposes interruption on its canonical terminal event."""
+    terminal = next((ev for ev in reversed(getattr(result, "events", ())) if ev.type == "result"), None)
+    if terminal is None:
+        return None
+    if terminal.subtype == "cancelled" or terminal.metadata.get("cancelled") is True:
+        return "cancelled"
+    if terminal.subtype == "wrapper_timeout" or terminal.metadata.get("timed_out") is True:
+        return "timed_out"
+    return None
 
 
 def _upstream_jobstore_has_session(session_id: str, agy_server_mod: Any) -> bool:
@@ -129,7 +263,7 @@ def _upstream_jobstore_has_session(session_id: str, agy_server_mod: Any) -> bool
         store = agy_server_mod._store
         if store is not None:
             for rec in store.list_jobs(limit=None):
-                if getattr(rec, "session_id", None) == session_id:
+                if rec.backend == "agy" and rec.status == "completed" and rec.session_id == session_id:
                     return True
     except Exception:  # noqa: BLE001
         pass
@@ -170,7 +304,10 @@ def _register_task_sessions_tool(mcp_instance: Any) -> None:
     def agy_task_sessions_tool(cwd: str | None = None, limit: int = 20) -> dict[str, Any]:
         if limit < 1 or limit > 100:
             return {"success": False, "error": "limit must be between 1 and 100"}
-        sessions = list_bridge_sessions("agy", cwd=cwd, limit=limit)
+        try:
+            sessions = list_bridge_sessions("agy", cwd=cwd, limit=limit)
+        except SessionStoreError as exc:
+            return {"success": False, "error": redact_sensitive_text(str(exc))}
         return {
             "success": True,
             "cwd_filter": cwd,
@@ -184,10 +321,11 @@ def _collect_and_update_agy_worktree(
     *,
     status: str,
     session_id: str | None,
-) -> tuple[list[str] | None, int | None]:
+    process_exit_verified: bool,
+) -> tuple[list[str] | None, int | None, str | None]:
     """Collect read-only worktree diff (preserving full count) and transition lease under resource lock."""
     if not wt_meta:
-        return None, None
+        return None, None, None
     wt_path = Path(wt_meta["worktree_path"])
     base_repo = Path(wt_meta["base_repo"])
     branch = str(wt_meta["branch"])
@@ -196,18 +334,27 @@ def _collect_and_update_agy_worktree(
 
     changed_files: list[str] | None = None
     changed_count: int | None = None
-    if wt_path.is_dir():
-        collected = list_worktree_changed_files_readonly(wt_path, base_commit)
-        if collected is not None:
-            changed_files, changed_count = collected
+    if process_exit_verified:
+        try:
+            collected = list_worktree_changed_files_readonly(wt_path, base_commit) if wt_path.is_dir() else None
+            if collected is not None:
+                changed_files, changed_count = collected
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     approved_oid: str | None = None
-    if status == "completed":
+    if not process_exit_verified:
+        lease_state = "uncertain_exit"
+    elif status == "completed":
         if changed_count is not None and changed_count > 0:
             lease_state = "awaiting_review"
         elif changed_count == 0:
-            lease_state = "no_changes"
-            approved_oid = get_branch_oid(base_repo, branch) or base_commit
+            try:
+                if get_branch_oid(base_repo, branch) == base_commit:
+                    approved_oid = base_commit
+            except (OSError, subprocess.SubprocessError):
+                pass
+            lease_state = "no_changes" if approved_oid else "awaiting_review"
         else:
             lease_state = "awaiting_review"
     elif status in ("cancelled", "timed_out", "failed", "blocked"):
@@ -215,9 +362,10 @@ def _collect_and_update_agy_worktree(
     else:
         lease_state = "failed"
 
+    updated = False
     try:
         with worktree_resource_lock():
-            update_worktree_lease(
+            updated = update_worktree_lease(
                 lease_id,
                 state=lease_state,
                 expected_states=("creating", "running"),
@@ -226,7 +374,7 @@ def _collect_and_update_agy_worktree(
             )
     except Exception:  # noqa: BLE001
         pass
-    return changed_files, changed_count
+    return changed_files, changed_count, None if updated else _AGY_LEASE_UPDATE_FAILED
 
 
 def _classify_sync_response(
@@ -247,6 +395,8 @@ def _classify_sync_response(
         return "rejected", "recursion_blocked"
     if "upstream error" in lowered:
         return "failed", "upstream_error"
+    if getattr(resp, "status", None) == "cancelled":
+        return "cancelled", "cancelled"
     if "timed out" in lowered or "timeout" in lowered:
         return "timed_out", "timeout"
     return "failed", None
@@ -282,8 +432,6 @@ def _wrap_sync_mcp_tool(tool_fn: Any, *, entrypoint: str) -> Any:
             "worktree_meta": None,
             "changed_files": None,
             "changed_count": None,
-            "session_use_token": None,
-            "session_use_sid": None,
         }
         token = _SYNC_TOOL_CTX.set(ctx)
         resp = None
@@ -304,11 +452,14 @@ def _wrap_sync_mcp_tool(tool_fn: Any, *, entrypoint: str) -> Any:
                     final_sid = str(sid_val).strip() if isinstance(sid_val, str) and sid_val.strip() else None
                 else:
                     rejected_early = not ctx["bridge_entered"]
-                    status, reason_code = _classify_sync_response(
-                        resp,
-                        gate_denied=bool(ctx.get("gate_denied")),
-                        rejected_early=rejected_early,
-                    )
+                    if "final_status" in ctx:
+                        status, reason_code = ctx["final_status"], ctx.get("reason_code")
+                    else:
+                        status, reason_code = _classify_sync_response(
+                            resp,
+                            gate_denied=bool(ctx.get("gate_denied")),
+                            rejected_early=rejected_early,
+                        )
                     final_err = None if status == "completed" else str(getattr(resp, "error", "") or "") or None
                     resp_sid = getattr(resp, "SESSION_ID", None)
                     final_sid = (
@@ -316,6 +467,8 @@ def _wrap_sync_mcp_tool(tool_fn: Any, *, entrypoint: str) -> Any:
                         if isinstance(resp_sid, str) and resp_sid.strip()
                         else (str(sid_val).strip() if isinstance(sid_val, str) and sid_val.strip() else None)
                     )
+                    if ctx.get("unpublished_session"):
+                        final_sid = None
 
                 has_req_sid = isinstance(sid_val, str) and bool(sid_val.strip())
                 if entrypoint == "agy_continue" or has_req_sid:
@@ -379,8 +532,6 @@ def _wrap_async_start_tool(tool_fn: Any, agy_server_mod: Any) -> Any:
             "gate_denied": False,
             "bound_job_id": None,
             "worktree_meta": None,
-            "session_use_token": None,
-            "session_use_sid": None,
         }
         _TLS.async_start_ctx = pending
         try:
@@ -388,8 +539,6 @@ def _wrap_async_start_tool(tool_fn: Any, agy_server_mod: Any) -> Any:
         except Exception as exc:  # noqa: BLE001
             _TLS.async_start_ctx = None
             try:
-                if pending.get("session_use_token") and pending.get("session_use_sid"):
-                    release_bridge_session_use("agy", pending["session_use_sid"], pending["session_use_token"])
                 record_audit_event(
                     invocation_id=inv_id,
                     direction="codex->agy",
@@ -419,32 +568,11 @@ def _wrap_async_start_tool(tool_fn: Any, agy_server_mod: Any) -> Any:
 
         # Otherwise submission failed/was rejected before running — settle once here.
         try:
-            if pending.get("session_use_token") and pending.get("session_use_sid"):
-                release_bridge_session_use("agy", pending["session_use_sid"], pending["session_use_token"])
-
             bound_job_id = pending.get("bound_job_id")
             sup = getattr(agy_server_mod, "_supervisor", None)
             if bound_job_id and sup is not None and hasattr(sup, "_audit_contexts"):
                 with _AUDIT_LOCK:
                     sup._audit_contexts.pop(bound_job_id, None)
-
-            wt_meta = pending.get("worktree_meta")
-            if wt_meta is not None:
-                with _AUDIT_LOCK:
-                    _WORKTREE_HANDLES_BY_PATH.pop(normalize_dir_key(wt_meta["worktree_path"]), None)
-                with worktree_resource_lock():
-                    if not Path(wt_meta["worktree_path"]).exists():
-                        update_worktree_lease(
-                            wt_meta["lease_id"],
-                            state="cleaned",
-                            expected_states=("creating", "running"),
-                        )
-                    else:
-                        update_worktree_lease(
-                            wt_meta["lease_id"],
-                            state="failed",
-                            expected_states=("creating", "running"),
-                        )
 
             err_text = str(getattr(resp, "error", "") or "") or "agy_start failed"
             lowered = err_text.lower()
@@ -509,9 +637,17 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
 
     if not _PATCHED:
         # 0. Prevent Windows MCP stdio stdin inheritance hangs in upstream git/probe subprocesses
-        safe_subprocess = _DevNullSubprocessProxy(subprocess)
-        agy_worktree_mod.subprocess = safe_subprocess  # type: ignore[assignment]
-        agy_adapter_mod.subprocess = safe_subprocess  # type: ignore[assignment]
+        agy_worktree_mod.subprocess = _DevNullSubprocessProxy(subprocess)  # type: ignore[assignment]
+        agy_adapter_mod.subprocess = _AgySubprocessProxy(subprocess, check_help=True)  # type: ignore[assignment]
+        orig_shutdown_cascade = agy_adapter_mod._shutdown_cascade
+
+        def _shutdown_owned_agy_child(child: Any, **kwargs: Any) -> int | None:
+            if not isinstance(child, _OwnedAgyChild):
+                return orig_shutdown_cascade(child, **kwargs)
+            child.verify_tree_exit()
+            return child.poll()
+
+        agy_adapter_mod._shutdown_cascade = _shutdown_owned_agy_child
 
         # 0b. Track upstream `create_worktree` calls with collision-free repo-scoped lease keys
         orig_create_worktree = agy_worktree_mod.create_worktree
@@ -521,9 +657,34 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
             # cannot race a freshly created worktree on a reused path/ref. Fail closed if
             # lease persistence fails: roll back the new worktree before releasing the lock.
             with worktree_resource_lock():
+                scope = _AGY_RUN_SCOPE.get()
+                raw_cwd = Path(cwd).expanduser()
+                repo = get_git_root(raw_cwd)
+                if repo is None:
+                    raise agy_worktree_mod.WorktreeError(f"cwd is not a git repository: {cwd}")
+                safe_name = agy_worktree_mod._validate_session_name(session_id)
+                expected_agy_dir = repo / agy_worktree_mod._WORKTREE_DIR_NAME
+                expected_container = expected_agy_dir / agy_worktree_mod._WORKTREE_SUBDIR
+                expected_worktree = expected_container / safe_name
+                if (
+                    has_reparse_point_in_chain(expected_agy_dir, container=repo)
+                    or has_reparse_point_in_chain(expected_container, container=repo)
+                    or has_reparse_point_in_chain(expected_worktree, container=expected_container)
+                ):
+                    raise agy_worktree_mod.WorktreeError(
+                        f"refusing to create worktree through symlink or reparse point: {expected_worktree}"
+                    )
                 handle = orig_create_worktree(cwd, session_id, base_ref=base_ref)
                 try:
-                    base_commit = get_head_commit(handle.base_repo)
+                    if (
+                        normalize_dir_key(handle.base_repo) != normalize_dir_key(repo)
+                        or normalize_dir_key(handle.path) != normalize_dir_key(expected_worktree)
+                        or has_reparse_point_in_chain(handle.path, container=expected_container)
+                    ):
+                        raise agy_worktree_mod.WorktreeError(
+                            f"created worktree escaped expected container: {handle.path}"
+                        )
+                    base_commit = get_head_commit(handle.path)
                     common_dir = get_git_common_dir(handle.base_repo) or (handle.base_repo / ".git")
                     lease_id = make_worktree_lease_id("agy", common_dir, handle.branch)
                     registered = register_worktree_lease(
@@ -532,9 +693,10 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                         repo_root=handle.base_repo,
                         git_common_dir=common_dir,
                         worktree_path=handle.path,
-                        container_root=handle.path.parent,
+                        container_root=expected_container,
                         branch=handle.branch,
                         base_commit=base_commit,
+                        session_id=scope.requested_sid if scope else None,
                         state="running",
                     )
                     if not registered:
@@ -548,6 +710,13 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                         f"failed to persist worktree lease (aborted safely): {exc}"
                     ) from exc
 
+                # Creation is reached only after admission, capability and slot checks.
+                # Like the local exclude helper, treat this metadata update as best effort.
+                try:
+                    ensure_local_git_exclude(handle.base_repo, ".agy-mcp/")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
                 meta = {
                     "lease_id": lease_id,
                     "worktree_path": str(handle.path),
@@ -555,8 +724,8 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                     "base_repo": str(handle.base_repo),
                     "base_commit": base_commit,
                 }
-                with _AUDIT_LOCK:
-                    _WORKTREE_HANDLES_BY_PATH[normalize_dir_key(handle.path)] = meta
+                if scope is not None:
+                    scope.worktree_meta = meta
                 sync_ctx = _SYNC_TOOL_CTX.get()
                 if sync_ctx is not None:
                     sync_ctx["worktree_meta"] = meta
@@ -569,41 +738,106 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
         agy_bridge_mod.create_worktree = _tracked_create_worktree  # type: ignore[assignment]
         agy_supervisor_mod.create_worktree = _tracked_create_worktree  # type: ignore[assignment]
 
+        def _require_protected_agy(adapter: Any) -> None:
+            if not isinstance(adapter, agy_adapter_mod.AgyPrintBackend):
+                raise RuntimeError("only the protected Agy backend is allowed")
+            capability = adapter.detect()
+            if capability.backend != "agy" or not capability.bin_path or not capability.supports_print:
+                raise RuntimeError("Agy backend unavailable or non-interactive mode could not be verified")
+            advertised_flags = agy_base_mod.detect_flags(capability.raw_help or "")
+            if not capability.supports_sandbox or not {"--sandbox", "--mode"} <= advertised_flags:
+                raise RuntimeError("Agy backend must advertise both --sandbox and --mode")
+
+        def _protect_adapter_selection(select_adapter: Any) -> Any:
+            def _select(request: Any, config: Any, safety: Any) -> Any:
+                try:
+                    # Explicit selection disables upstream auto fallback to Gemini.
+                    adapter, warnings = select_adapter(request.model_copy(update={"backend": "agy"}), config, safety)
+                    if not isinstance(adapter, agy_adapter_mod.AgyPrintBackend):
+                        raise RuntimeError("only the protected Agy backend is allowed")
+                    adapter.build_command(request, log_path=None)
+                except Exception:
+                    _mark_gate_denied()
+                    raise
+                return adapter, warnings
+
+            return _select
+
+        agy_bridge_mod._select_backend = _protect_adapter_selection(agy_bridge_mod._select_backend)
+
         # 1. Shared concurrency pool + async audit context binding for Supervisor (`agy_start`)
         orig_sup_init = agy_supervisor_mod.Supervisor.__init__
-        orig_sup_finalize = agy_supervisor_mod.Supervisor._finalize
+        orig_sup_start_reserved = agy_supervisor_mod.Supervisor._start_reserved
+        orig_sup_run_job = agy_supervisor_mod.Supervisor._run_job
+
+        def _scoped_sup_start_reserved(self, request: Any, *, job_id: str) -> Any:
+            scope = _AgyRunScope(requested_sid=request.session_id)
+            token = _AGY_RUN_SCOPE.set(scope)
+            resp = None
+            try:
+                resp = orig_sup_start_reserved(self, request, job_id=job_id)
+                return resp
+            finally:
+                _AGY_RUN_SCOPE.reset(token)
+                if not getattr(resp, "success", False):
+                    if scope.job_id:
+                        with _AUDIT_LOCK:
+                            self._agy_run_scopes.pop(scope.job_id, None)
+                    try:
+                        if scope.worktree_meta:
+                            meta = scope.worktree_meta
+                            updated = False
+                            try:
+                                with worktree_resource_lock():
+                                    updated = update_worktree_lease(
+                                        meta["lease_id"],
+                                        state="failed" if Path(meta["worktree_path"]).exists() else "cleaned",
+                                        expected_states=("creating", "running"),
+                                    )
+                            except Exception:  # noqa: BLE001
+                                pass
+                            if not updated:
+                                if resp is None:
+                                    raise RuntimeError(_AGY_LEASE_UPDATE_FAILED)
+                                resp.error = _join_agy_errors(resp.error, _AGY_LEASE_UPDATE_FAILED)
+                    finally:
+                        _release_agy_scope_session(scope)
+
+        def _scoped_sup_run_job(self, job_id: str, *args: Any, **kwargs: Any) -> None:
+            with _AUDIT_LOCK:
+                scope = self._agy_run_scopes.pop(job_id, None) or _AgyRunScope()
+            token = _AGY_RUN_SCOPE.set(scope)
+            try:
+                orig_sup_run_job(self, job_id, *args, **kwargs)
+            finally:
+                _AGY_RUN_SCOPE.reset(token)
+                _release_agy_scope_session(scope)
 
         def _tight_sup_init(self, *args: Any, **kwargs: Any) -> None:
             requested = kwargs.get("max_concurrent_jobs")
             effective = _SHARED_CAP if requested is None else min(int(requested), _SHARED_CAP)
             kwargs["max_concurrent_jobs"] = effective
             orig_sup_init(self, *args, **kwargs)
+            self._adapter_factory = _protect_adapter_selection(self._adapter_factory)
             self._job_slots = _SHARED_SLOTS
             self._max_concurrent_jobs = _SHARED_CAP
             self._audit_contexts: dict[str, dict[str, Any]] = {}
+            self._agy_run_scopes: dict[str, _AgyRunScope] = {}
 
             orig_create_job = self.store.create_job
 
             def _bound_create_job(*cj_args: Any, **cj_kwargs: Any) -> Any:
                 record = orig_create_job(*cj_args, **cj_kwargs)
+                if (scope := _AGY_RUN_SCOPE.get()) is not None:
+                    scope.job_id = record.job_id
+                    with _AUDIT_LOCK:
+                        self._agy_run_scopes[record.job_id] = scope
                 pending = getattr(_TLS, "async_start_ctx", None)
                 if isinstance(pending, dict):
                     pending["bound_job_id"] = record.job_id
                     ctx_copy = dict(pending)
                     with _AUDIT_LOCK:
                         self._audit_contexts[record.job_id] = ctx_copy
-                    wt_meta = pending.get("worktree_meta")
-                    if wt_meta is not None:
-                        try:
-                            with worktree_resource_lock():
-                                update_worktree_lease(
-                                    wt_meta["lease_id"],
-                                    state="running",
-                                    expected_states=("creating", "running"),
-                                    session_id=record.session_id,
-                                )
-                        except Exception:  # noqa: BLE001
-                            pass
                 return record
 
             self.store.create_job = _bound_create_job  # type: ignore[method-assign]
@@ -618,125 +852,143 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
             request: Any,
             route_warnings: list[str],
         ) -> None:
-            finalize_exc: str | None = None
+            scope = _AGY_RUN_SCOPE.get() or _AgyRunScope()
+            with _AUDIT_LOCK:
+                ctx = self._audit_contexts.pop(job_id, {})
+            wt_meta = scope.worktree_meta
+
+            exit_code = getattr(result, "exit_code", None)
+            requested_sid = ctx.get("requested_sid") or request.session_id
+            final_sid = getattr(result, "session_id", None) or requested_sid
+            lease_sid = final_sid
+            status, reason_code, error = "failed", None, run_error
+            interruption = scope.interruption or _adapter_interruption(result)
+            if interruption:
+                status, reason_code, error = _INTERRUPTED_AGY_RESULTS[interruption]
+                if not requested_sid:
+                    final_sid = None
+            elif exit_code == 0 and result.had_upstream_error:
+                status, reason_code = "upstream_error", "upstream_error"
+                error = error or result.upstream_error_text or agy_supervisor_mod._pick_error_from_events(result.events)
+                error = self.safety.redact(error or "upstream error")
+            elif exit_code == 0:
+                status = "completed"
+            elif cancel_event.is_set():
+                status, reason_code = "cancelled", "cancelled"
+                if not requested_sid:
+                    final_sid = None
+            elif result is not None:
+                error = error or agy_supervisor_mod._pick_error_from_events(result.events) or "non-zero exit"
+                if "timed out" in error.lower():
+                    reason_code = "timeout"
+
+            if wt_meta and exit_code is not None and scope.child is None:
+                scope.process_exit_verified = False
+            safety_reason, safety_error = _agy_scope_failure(scope)
+            if safety_error:
+                if status == "completed":
+                    status = "failed"
+                reason_code = reason_code or safety_reason
+                error = _join_agy_errors(error, safety_error)
+                final_sid = None
+
+            audit_status = "timed_out" if reason_code == "timeout" else status
+            if audit_status == "upstream_error":
+                audit_status = "failed"
             try:
-                orig_sup_finalize(
-                    self,
-                    job_id=job_id,
-                    result=result,
-                    run_error=run_error,
-                    cancel_event=cancel_event,
-                    request=request,
-                    route_warnings=route_warnings,
+                changed_files, changed_count, lease_error = _collect_and_update_agy_worktree(
+                    wt_meta,
+                    status=audit_status,
+                    session_id=lease_sid,
+                    process_exit_verified=scope.process_exit_verified,
                 )
+            except Exception:  # noqa: BLE001 - leave the lease retained if settlement is interrupted
+                changed_files, changed_count, lease_error = None, None, _AGY_LEASE_UPDATE_FAILED
+            if lease_error:
+                if status == "completed":
+                    status = audit_status = "failed"
+                reason_code = reason_code or "lease_update_failed"
+                error = _join_agy_errors(error, lease_error)
+
+            try:
+                record = self.store.get_job(job_id)
+                if record is None:
+                    self.store.append_event(
+                        job_id,
+                        agy_models_mod.CanonicalEvent(
+                            type="error", subtype="meta_lost",
+                            text=f"job meta vanished before finalize: status={status!r}",
+                        ),
+                    )
+                else:
+                    # Publish exactly once after safety, session and lease outcomes are known.
+                    record.touch(status=status)
+                    record.finished_at = record.updated_at
+                    record.exit_code = exit_code
+                    record.session_id = final_sid
+                    record.error = error
+                    if result is not None and result.artifacts:
+                        record.artifacts = list(result.artifacts)
+                    if route_warnings:
+                        record.extra.setdefault("route_warnings", list(route_warnings))
+                    if reason_code:
+                        record.extra["reason_code"] = reason_code
+                    if safety_error:
+                        record.extra[safety_reason] = safety_error
+                    if lease_error:
+                        record.extra["lease_update_error"] = lease_error
+                    _persist_agy_job(self.store, record)
             except Exception as exc:  # noqa: BLE001
-                finalize_exc = str(exc)
-                raise
+                # The audit records the publication failure even if the job store is unavailable.
+                audit_status = "failed"
+                reason_code = "job_store_update_failed"
+                error = _join_agy_errors(error, self.safety.redact(str(exc)))
             finally:
                 try:
-                    with _AUDIT_LOCK:
-                        ctx = getattr(self, "_audit_contexts", {}).pop(job_id, None)
-                        wt_meta = (ctx or {}).get("worktree_meta")
-                        req_cwd_key = normalize_dir_key(str(getattr(request, "cwd", ".")))
-                        if wt_meta is None:
-                            wt_meta = _WORKTREE_HANDLES_BY_PATH.pop(req_cwd_key, None)
-                        else:
-                            _WORKTREE_HANDLES_BY_PATH.pop(normalize_dir_key(wt_meta["worktree_path"]), None)
-
-                    if ctx and ctx.get("session_use_token") and ctx.get("session_use_sid"):
-                        release_bridge_session_use("agy", ctx["session_use_sid"], ctx["session_use_token"])
-
-                    record = None
+                    _release_agy_scope_session(scope)
+                finally:
                     try:
-                        record = self.store.get_job(job_id)
+                        started_mono = ctx.get("started_mono")
+                        record_audit_event(
+                            invocation_id=ctx.get("invocation_id") or new_invocation_id("agy"),
+                            direction="codex->agy",
+                            entrypoint=ctx.get("entrypoint") or "agy_start",
+                            job_id=job_id,
+                            role=ctx.get("role") or request.mode,
+                            cwd=ctx.get("cwd") or str(request.cwd),
+                            model=ctx.get("model") or request.model,
+                            session_mode="continue" if requested_sid else ("new" if final_sid else "ephemeral"),
+                            session_id=final_sid,
+                            session_reused=audit_status == "completed" and bool(requested_sid),
+                            status=audit_status,
+                            reason_code=reason_code,
+                            duration_sec=time.monotonic() - started_mono if isinstance(started_mono, float) else 0.0,
+                            write_mode=bool(ctx.get("write_mode")) or _is_write_request(request) or wt_meta is not None,
+                            changed_files=changed_files,
+                            changed_count=changed_count,
+                            error=None if audit_status == "completed" else error,
+                            prompt_hint=ctx.get("prompt_hint") or make_label_hint(request.prompt),
+                        )
                     except Exception:  # noqa: BLE001
-                        record = None
-
-                    raw_status = getattr(record, "status", None)
-                    if raw_status is None or raw_status == "running":
-                        # Upstream finalize threw before updating store; infer from result/cancel_event
-                        was_cancelled = cancel_event.is_set()
-                        if result is None:
-                            raw_status = "cancelled" if was_cancelled else "failed"
-                        elif getattr(result, "exit_code", None) == 0 and getattr(result, "had_upstream_error", False):
-                            raw_status = "upstream_error"
-                        elif getattr(result, "exit_code", None) == 0:
-                            raw_status = "completed"
-                        elif was_cancelled:
-                            raw_status = "cancelled"
-                        else:
-                            raw_status = "failed"
-
-                    err_text = (getattr(record, "error", None) if record is not None else None) or run_error or finalize_exc
-                    reason_code: str | None = None
-                    if raw_status == "completed":
-                        audit_status = "completed"
-                    elif raw_status == "cancelled":
-                        audit_status = "cancelled"
-                        reason_code = "cancelled"
-                    elif raw_status == "upstream_error":
-                        audit_status = "failed"
-                        reason_code = "upstream_error"
-                    else:
-                        timed_out_flag = bool(getattr(result, "timed_out", False)) if result is not None else False
-                        err_lower = str(err_text or "").lower()
-                        if timed_out_flag or "timed out" in err_lower:
-                            audit_status = "timed_out"
-                            reason_code = "timeout"
-                        else:
-                            audit_status = "failed"
-
-                    final_sid = (
-                        (getattr(record, "session_id", None) if record is not None else None)
-                        or (getattr(result, "session_id", None) if result is not None else None)
-                        or getattr(request, "session_id", None)
-                    )
-                    changed_files, changed_count = _collect_and_update_agy_worktree(
-                        wt_meta,
-                        status=audit_status,
-                        session_id=str(final_sid) if final_sid else None,
-                    )
-
-                    req_sid = (ctx or {}).get("requested_sid") or getattr(request, "session_id", None)
-                    started_mono = (ctx or {}).get("started_mono")
-                    duration = (time.monotonic() - started_mono) if isinstance(started_mono, float) else 0.0
-                    orig_cwd = (ctx or {}).get("cwd") or str(getattr(request, "cwd", "."))
-                    role_val = (ctx or {}).get("role") or str(getattr(request, "mode", "ask"))
-                    model_val = (ctx or {}).get("model") or getattr(request, "model", None)
-                    write_flag = bool((ctx or {}).get("write_mode")) or _is_write_request(request) or (wt_meta is not None)
-
-                    if req_sid:
-                        session_mode = "continue"
-                        session_reused = (audit_status == "completed")
-                    else:
-                        session_mode = "new" if final_sid else "ephemeral"
-                        session_reused = False
-
-                    record_audit_event(
-                        invocation_id=(ctx or {}).get("invocation_id") or new_invocation_id("agy"),
-                        direction="codex->agy",
-                        entrypoint=(ctx or {}).get("entrypoint") or "agy_start",
-                        job_id=job_id,
-                        role=role_val,
-                        cwd=orig_cwd,
-                        model=model_val if isinstance(model_val, str) else None,
-                        session_mode=session_mode,
-                        session_id=str(final_sid) if final_sid else None,
-                        session_reused=session_reused,
-                        status=audit_status,
-                        reason_code=reason_code,
-                        duration_sec=duration,
-                        write_mode=write_flag,
-                        changed_files=changed_files,
-                        changed_count=changed_count,
-                        error=None if audit_status == "completed" else (str(err_text) if err_text else None),
-                        prompt_hint=(ctx or {}).get("prompt_hint") or make_label_hint(str(getattr(request, "prompt", ""))),
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                        pass
 
         agy_supervisor_mod.Supervisor.__init__ = _tight_sup_init  # type: ignore[method-assign]
         agy_supervisor_mod.Supervisor._finalize = _audited_sup_finalize  # type: ignore[method-assign]
+        agy_supervisor_mod.Supervisor._start_reserved = _scoped_sup_start_reserved  # type: ignore[method-assign]
+        agy_supervisor_mod.Supervisor._run_job = _scoped_sup_run_job  # type: ignore[method-assign]
+
+        orig_result_text = agy_server_mod._result_text_from_events
+
+        def _settled_result_text(events: list[Any], *, status: str, fallback: str | None, safety: Any) -> str:
+            public_failures = (
+                _UNCERTAIN_AGY_EXIT, _AGY_LEASE_UPDATE_FAILED, "Agy session registration failed",
+                "Agy job cancelled", "Agy job timed out",
+            )
+            if status != "completed" and fallback and any(reason in fallback for reason in public_failures):
+                return safety.redact(fallback)
+            return orig_result_text(events, status=status, fallback=fallback, safety=safety)
+
+        agy_server_mod._result_text_from_events = _settled_result_text
 
         # 2. Shared concurrency pool + recursion guard + worker-thread diff/lease handling for sync calls
         orig_bridge_run = agy_server_mod._bridge_run
@@ -761,11 +1013,11 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                     "worktree_meta": None,
                     "changed_files": None,
                     "changed_count": None,
-                    "session_use_token": None,
-                    "session_use_sid": None,
                 }
                 token = _SYNC_TOOL_CTX.set(active_ctx)
 
+            scope = _AgyRunScope(requested_sid=request.session_id)
+            scope_token = _AGY_RUN_SCOPE.set(scope)
             resp = None
             try:
                 recursion_error = check_recursion_guard()
@@ -806,20 +1058,17 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                     if updates:
                         effective_req = effective_req.model_copy(update=updates)
                     resp = orig_bridge_run(effective_req, config, safety)
+                    if interruption := scope.interruption:
+                        resp.status, _, resp.error = _INTERRUPTED_AGY_RESULTS[interruption]
+                        resp.success = False
+                        if not getattr(effective_req, "session_id", None):
+                            resp.SESSION_ID = ""
                     return resp
                 finally:
                     slots.release()
             finally:
                 # Run blocking git diff, lease transition, and session-use release HERE on the worker thread
                 try:
-                    if active_ctx.get("session_use_token") and active_ctx.get("session_use_sid"):
-                        release_bridge_session_use(
-                            "agy",
-                            active_ctx["session_use_sid"],
-                            active_ctx["session_use_token"],
-                        )
-                        active_ctx["session_use_token"] = None
-
                     status, reason_code = _classify_sync_response(
                         resp,
                         gate_denied=bool(active_ctx.get("gate_denied")),
@@ -830,18 +1079,47 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                     final_sid = (
                         str(resp_sid).strip() if isinstance(resp_sid, str) and resp_sid.strip() else None
                     ) or req_sid
+                    lease_sid = final_sid
 
-                    wt_meta = active_ctx.get("worktree_meta")
-                    if wt_meta is not None:
-                        with _AUDIT_LOCK:
-                            _WORKTREE_HANDLES_BY_PATH.pop(normalize_dir_key(wt_meta["worktree_path"]), None)
-                        c_files, c_count = _collect_and_update_agy_worktree(
-                            wt_meta,
-                            status=status,
-                            session_id=str(final_sid) if final_sid else None,
-                        )
-                        active_ctx["changed_files"] = c_files
-                        active_ctx["changed_count"] = c_count
+                    if scope.interruption and not req_sid:
+                        final_sid = None
+                        active_ctx["unpublished_session"] = True
+                        if resp is not None:
+                            resp.SESSION_ID = ""
+
+                    wt_meta = scope.worktree_meta
+                    if wt_meta and status == "completed" and scope.child is None:
+                        scope.process_exit_verified = False
+                    safety_reason, safety_error = _agy_scope_failure(scope)
+                    if safety_error:
+                        if status == "completed":
+                            status = "failed"
+                        reason_code = reason_code or safety_reason
+                        final_sid = None
+                        active_ctx["unpublished_session"] = True
+                        if resp is not None:
+                            resp.SESSION_ID = ""
+
+                    c_files, c_count, lease_error = _collect_and_update_agy_worktree(
+                        wt_meta,
+                        status=status,
+                        session_id=lease_sid,
+                        process_exit_verified=scope.process_exit_verified,
+                    )
+                    if lease_error:
+                        if status == "completed":
+                            status = "failed"
+                        reason_code = reason_code or "lease_update_failed"
+
+                    if resp is not None and (safety_error or lease_error):
+                        if resp.success:
+                            resp.status = "failed"
+                        resp.success = False
+                        resp.error = _join_agy_errors(resp.error, safety_error, lease_error)
+                    active_ctx["final_status"] = status
+                    active_ctx["reason_code"] = reason_code
+                    active_ctx["changed_files"] = c_files
+                    active_ctx["changed_count"] = c_count
 
                     if local_managed:
                         record_audit_event(
@@ -863,11 +1141,23 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                             error=None if status == "completed" else (str(getattr(resp, "error", "") or "") or None),
                             prompt_hint=make_label_hint(str(getattr(request, "prompt", ""))),
                         )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception:  # noqa: BLE001 - a caller must not observe an unverified success
+                    active_ctx["final_status"] = "failed"
+                    active_ctx["reason_code"] = "settlement_failed"
+                    active_ctx["unpublished_session"] = True
+                    if resp is not None:
+                        resp.error = _join_agy_errors(
+                            resp.error, _AGY_LEASE_UPDATE_FAILED if scope.worktree_meta else _AGY_SETTLEMENT_FAILED,
+                        )
+                        if resp.success:
+                            resp.status = "failed"
+                        resp.success = False
+                        resp.SESSION_ID = ""
                 finally:
+                    _AGY_RUN_SCOPE.reset(scope_token)
                     if local_managed and token is not None:
                         _SYNC_TOOL_CTX.reset(token)
+                    _release_agy_scope_session(scope)
 
         agy_server_mod._bridge_run = _guarded_bridge_run  # type: ignore[assignment]
 
@@ -916,22 +1206,47 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
 
         agy_adapter_mod.AgyPrintBackend._build_subprocess_env = _patched_build_env  # type: ignore[method-assign]
 
-        # 4b. Phase 2B: record every bridge-created `agy` session_id (never revoking retired tombstones)
+        # 4b. Phase 2B: record sessions only from successful Agy runs.
         orig_agy_run = agy_adapter_mod.AgyPrintBackend.run
 
         def _patched_agy_run(self, request: Any, *args: Any, **kwargs: Any) -> Any:
-            res = orig_agy_run(self, request, *args, **kwargs)
-            sid = getattr(res, "session_id", None)
-            if isinstance(sid, str) and sid.strip() and getattr(res, "exit_code", None) == 0:
-                record_bridge_session(
-                    backend="agy",
-                    session_id=sid.strip(),
-                    cwd=str(getattr(request, "cwd", ".")),
-                    role=str(getattr(request, "mode", "ask")),
-                    origin="bridge",
-                    label=make_label_hint(str(getattr(request, "prompt", ""))),
-                )
-            return res
+            scope = _AGY_RUN_SCOPE.get() or _AgyRunScope()
+            scope_token = _AGY_RUN_SCOPE.set(scope)
+            try:
+                try:
+                    res = orig_agy_run(self, request, *args, **kwargs)
+                finally:
+                    if scope.child is not None:
+                        try:
+                            scope.process_exit_verified = scope.child.verify_tree_exit()
+                        finally:
+                            try:
+                                scope.child.close()
+                            except Exception:  # noqa: BLE001 - do not mask the adapter result
+                                pass
+                scope.interruption = _adapter_interruption(res)
+                if res.exit_code is not None and scope.child is None:
+                    scope.process_exit_verified = False
+                sid = res.session_id
+                if (
+                    scope.process_exit_verified and not scope.interruption and res.exit_code == 0
+                    and not res.had_upstream_error and isinstance(sid, str) and sid.strip()
+                ):
+                    try:
+                        outcome = record_bridge_session(
+                            backend="agy", session_id=sid.strip(), cwd=str(request.cwd), role=request.mode,
+                            origin="bridge", label=make_label_hint(request.prompt),
+                        )
+                        failure = outcome.get("registration_error")
+                        if outcome.get("persisted") is not True:
+                            scope.registration_error = _join_agy_errors(
+                                "Agy session registration failed", self.safety.redact(str(failure)) if failure else None,
+                            )
+                    except Exception:  # noqa: BLE001 - a failed write cannot publish a resumable ID
+                        scope.registration_error = "Agy session registration failed"
+                return res
+            finally:
+                _AGY_RUN_SCOPE.reset(scope_token)
 
         agy_adapter_mod.AgyPrintBackend.run = _patched_agy_run  # type: ignore[method-assign]
 
@@ -957,16 +1272,17 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
         orig_build_command = agy_adapter_mod.AgyPrintBackend.build_command
 
         def _patched_build_command(self, request: Any, *, log_path: Path | None) -> list[str]:
+            _require_protected_agy(self)
             effective_req = request
             if not getattr(effective_req, "sandbox", False):
                 effective_req = effective_req.model_copy(update={"sandbox": True})
             argv = orig_build_command(self, effective_req, log_path=log_path)
-            cap_info = self.detect()
-            if cap_info.supports_sandbox and "--sandbox" not in argv:
+            if any(arg == "--mode" or arg.startswith(("--mode=", "--sandbox=")) for arg in argv[1:]):
+                raise RuntimeError("Agy command supplied an unexpected sandbox or mode override")
+            if "--sandbox" not in argv:
                 argv.append("--sandbox")
-            if agy_base_mod.has_flag(cap_info.raw_help or "", "--mode") and "--mode" not in argv:
-                target_mode = "accept-edits" if (is_write_enabled() and _is_write_request(effective_req)) else "plan"
-                argv.extend(["--mode", target_mode])
+            target_mode = "accept-edits" if (is_write_enabled() and _is_write_request(effective_req)) else "plan"
+            argv.extend(["--mode", target_mode])
             return argv
 
         agy_adapter_mod.AgyPrintBackend.build_command = _patched_build_command  # type: ignore[method-assign]
@@ -994,6 +1310,61 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
             if recursion_error:
                 _mark_gate_denied()
                 return agy_safety_mod.SafetyDecision(allowed=False, reason=recursion_error)
+            if request.backend not in ("auto", "agy"):
+                _mark_gate_denied()
+                return agy_safety_mod.SafetyDecision(
+                    allowed=False,
+                    reason="only the protected Agy backend is allowed; use backend='agy' or 'auto'",
+                )
+
+            wants_write = getattr(request, "mode", None) == "execute" or bool(getattr(request, "allow_write", False))
+            if not is_write_enabled() and wants_write:
+                _mark_gate_denied()
+                return agy_safety_mod.SafetyDecision(
+                    allowed=False,
+                    reason=(
+                        "Phase 1 is read-only: execute/allow_write is disabled until Phase 2 "
+                        "(git worktree write isolation). Set AGENT_BRIDGE_ENABLE_WRITE=1 when ready."
+                    ),
+                )
+
+            if is_write_enabled() and _is_write_request(request):
+                if getattr(request, "worktree", None) is not True:
+                    _mark_gate_denied()
+                    return agy_safety_mod.SafetyDecision(
+                        allowed=False,
+                        reason="Phase 2A forbids bare main-checkout writes: worktree=True is mandatory.",
+                    )
+                repo = get_git_root(cwd)
+                if repo is None or not is_git_workspace:
+                    _mark_gate_denied()
+                    return agy_safety_mod.SafetyDecision(
+                        allowed=False,
+                        reason=f"Phase 2A execute+allow_write requires a Git repository for worktree isolation: {cwd}",
+                    )
+                if not supports_full_tree_ownership():
+                    _mark_gate_denied()
+                    return agy_safety_mod.SafetyDecision(
+                        allowed=False,
+                        reason="Agy worktree writes require full process tree ownership on this platform",
+                    )
+
+            decision = orig_gate_request(
+                self,
+                request,
+                worktree_default=True if is_write_enabled() else worktree_default,
+                is_git_workspace=is_git_workspace,
+                cwd=cwd,
+            )
+            allowed = getattr(decision, "allowed", None)
+            if not isinstance(allowed, bool):
+                _mark_gate_denied()
+                return agy_safety_mod.SafetyDecision(
+                    allowed=False, reason="Agy could not verify the upstream safety policy decision",
+                )
+            if not allowed:
+                _mark_gate_denied()
+                return decision
 
             acquired_sid: str | None = None
             acquired_token: str | None = None
@@ -1019,62 +1390,11 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
                 acquired_sid = cleaned_sid
                 acquired_token = tok
 
-            def _release_if_unattached() -> None:
-                if acquired_token and acquired_sid:
-                    release_bridge_session_use("agy", acquired_sid, acquired_token)
-
-            wants_write = getattr(request, "mode", None) == "execute" or bool(getattr(request, "allow_write", False))
-            if not is_write_enabled() and wants_write:
-                _release_if_unattached()
-                _mark_gate_denied()
-                return agy_safety_mod.SafetyDecision(
-                    allowed=False,
-                    reason=(
-                        "Phase 1 is read-only: execute/allow_write is disabled until Phase 2 "
-                        "(git worktree write isolation). Set AGENT_BRIDGE_ENABLE_WRITE=1 when ready."
-                    ),
-                )
-
-            if is_write_enabled() and _is_write_request(request):
-                if getattr(request, "worktree", None) is False:
-                    _release_if_unattached()
-                    _mark_gate_denied()
-                    return agy_safety_mod.SafetyDecision(
-                        allowed=False,
-                        reason="Phase 2A forbids bare main-checkout writes: worktree=True is mandatory.",
-                    )
-                repo = get_git_root(cwd)
-                if repo is None or not is_git_workspace:
-                    _release_if_unattached()
-                    _mark_gate_denied()
-                    return agy_safety_mod.SafetyDecision(
-                        allowed=False,
-                        reason=f"Phase 2A execute+allow_write requires a Git repository for worktree isolation: {cwd}",
-                    )
-                ensure_local_git_exclude(repo, ".agy-mcp/")
-
-            decision = orig_gate_request(
-                self,
-                request,
-                worktree_default=True if is_write_enabled() else worktree_default,
-                is_git_workspace=is_git_workspace,
-                cwd=cwd,
-            )
-            if not getattr(decision, "allowed", True):
-                _release_if_unattached()
-                _mark_gate_denied()
-                return decision
-
             # Bind active-use token to current lifecycle context (or release if direct policy unit call)
             if acquired_token and acquired_sid:
-                sync_ctx = _SYNC_TOOL_CTX.get()
-                async_ctx = getattr(_TLS, "async_start_ctx", None)
-                if sync_ctx is not None:
-                    sync_ctx["session_use_token"] = acquired_token
-                    sync_ctx["session_use_sid"] = acquired_sid
-                elif isinstance(async_ctx, dict):
-                    async_ctx["session_use_token"] = acquired_token
-                    async_ctx["session_use_sid"] = acquired_sid
+                if (scope := _AGY_RUN_SCOPE.get()) is not None:
+                    scope.session_use_token = acquired_token
+                    scope.requested_sid = acquired_sid
                 else:
                     release_bridge_session_use("agy", acquired_sid, acquired_token)
             return decision

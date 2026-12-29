@@ -605,7 +605,8 @@ def test_bridge_gc_lease_safety_dirty_skip_active_preserve_and_untracked_report(
     dry = run_gc(dry_run=True, worktree_hours=24, roots=[str(repo_dir)], db_path=db_path, registry_path=reg_path)
     assert dry["ok"] is True
     assert wt_clean_applied.worktree_path.exists()
-    assert len(dry["worktrees"]["candidates"]) == 2  # applied + dirty
+    assert [r["lease_id"] for r in dry["worktrees"]["candidates"]] == ["codex:job_applied"]
+    assert [r["lease_id"] for r in dry["worktrees"]["skipped_during_apply"]] == ["codex:job_dirty"]
     preserved_ids = {p["lease_id"]: p["reason"] for p in dry["worktrees"]["preserved_leases"]}
     assert preserved_ids["codex:job_review"] == "awaiting_review_preserved"
     assert preserved_ids["codex:job_live"] == "owner_process_alive_or_uncertain"
@@ -844,6 +845,7 @@ def test_p0_1_repo_scoped_leases_approved_oid_and_preserve_on_advanced_branch(
     assert res["worktrees"]["cleaned"] == []
     assert [s["lease_id"] for s in res["worktrees"]["skipped_during_apply"]] == [lid_a]
     # Branch MUST still exist because OID advanced past approved_oid, and lease stays retryable (`applied`)
+    assert wt.worktree_path.is_dir()
     assert get_branch_oid(repo_a, wt.branch) is not None
     lease_after = get_worktree_lease(lid_a, db_path=db_path)
     assert lease_after is not None and lease_after["state"] == "applied"
@@ -1118,14 +1120,14 @@ def test_p0_2_cancel_with_unverified_subtree_exit_blocks_explicit_cleanup(
     sleeper = tmp_path / "slow_worker.py"
     sleeper.write_text("import sys, time; sys.stdin.read(); time.sleep(30)", encoding="utf-8")
 
-    # Simulate root terminated via Win32 fallback while subtree exit remains unverified (returns False)
-    real_kill = codex_mcp_mod.kill_process_tree
+    # Perform real cleanup but withhold the full-tree exit proof from the supervisor.
+    real_terminate = codex_mcp_mod.OwnedProcess.terminate_tree
 
-    def _unverified_kill(pid: int) -> bool:
-        real_kill(pid)
+    def _unverified_terminate(proc, timeout: float = 2.0) -> bool:
+        real_terminate(proc, timeout)
         return False
 
-    monkeypatch.setattr(codex_mcp_mod, "kill_process_tree", _unverified_kill)
+    monkeypatch.setattr(codex_mcp_mod.OwnedProcess, "terminate_tree", _unverified_terminate)
 
     sup = CodexSupervisor(
         max_concurrency=2,
@@ -1137,7 +1139,10 @@ def test_p0_2_cancel_with_unverified_subtree_exit_blocks_explicit_cleanup(
     started = sup.start_job(prompt="slow work", cwd=str(repo), role="worker", timeout=30)
     assert started["success"] is True
     job_id = started["job_id"]
-    time.sleep(0.2)
+    deadline = time.monotonic() + 5.0
+    while sup._jobs[job_id].pid is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sup._jobs[job_id].pid is not None
 
     cancel_res = sup.cancel_job(job_id)
     assert cancel_res["success"] is True and cancel_res["cancelled"] is True

@@ -40,6 +40,7 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _INTERNAL_CODEX_TITLES = frozenset({"Guardian review"})
 _MAX_ROLLOUT_FILES_SCAN = 200
 _REGISTRY_LOCK = threading.RLock()
+_LOCAL_UNCERTAIN_SESSIONS: set[tuple[str, str]] = set()
 _REPLACE_RETRIES = 6
 
 RegistryState = Literal["missing", "ok", "corrupt", "unreadable"]
@@ -137,7 +138,9 @@ def _clean_active_uses(raw: Any) -> dict[str, dict[str, dict[str, Any]]]:
             if isinstance(pid, int) and pid > 0:
                 alive = is_process_alive(pid, sig if isinstance(sig, str) else None)
                 if alive is False:
-                    continue
+                    if not meta.get("requires_verified_exit"):
+                        continue
+                    meta = {**meta, "uncertain_exit": True}
             live_tokens[str(tok)] = dict(meta)
         if live_tokens:
             cleaned[str(key)] = live_tokens
@@ -154,12 +157,10 @@ def _read_registry_payload_unlocked(
     str | None,
 ]:
     """Read registry distinguishing `missing`, `ok`, `corrupt`, and `unreadable`."""
-    if not path.exists():
-        return "missing", {}, {}, {}, None
-    if not path.is_file():
-        return "unreadable", {}, {}, {}, f"registry path is not a regular file: {path}"
     try:
         raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "missing", {}, {}, {}, None
     except UnicodeDecodeError as exc:
         return "corrupt", {}, {}, {}, f"invalid UTF-8 in registry: {exc}"
     except OSError as exc:
@@ -173,9 +174,9 @@ def _read_registry_payload_unlocked(
     entries = data.get("sessions")
     if not isinstance(entries, dict):
         return "corrupt", {}, {}, {}, "registry 'sessions' field is missing or not an object"
-    clean_entries: dict[str, dict[str, Any]] = {
-        str(k): dict(v) for k, v in entries.items() if isinstance(v, dict)
-    }
+    if any(not isinstance(v, dict) for v in entries.values()):
+        return "corrupt", {}, {}, {}, "invalid entry in session registry"
+    clean_entries = dict(entries)
     if "retired" in data:
         retired_raw = data["retired"]
         if not isinstance(retired_raw, dict) or not all(
@@ -187,6 +188,12 @@ def _read_registry_payload_unlocked(
         retired = {}
     if "active_uses" in data and not isinstance(data["active_uses"], dict):
         return "corrupt", {}, {}, {}, "registry 'active_uses' field must be an object"
+    for tokens in data.get("active_uses", {}).values():
+        if not isinstance(tokens, dict) or any(
+            not isinstance(meta, dict) or type(meta.get("pid")) is not int or meta["pid"] <= 0
+            for meta in tokens.values()
+        ):
+            return "corrupt", {}, {}, {}, "invalid active session protection record"
     active_uses = _clean_active_uses(data.get("active_uses"))
     return "ok", clean_entries, retired, active_uses, None
 
@@ -289,31 +296,40 @@ def authorize_and_acquire_bridge_session(
     """
     path = registry_path or default_registry_path()
     key = _registry_key(backend, session_id)
+    local_key = (normalize_dir_key(path), key)
     try:
-        with _REGISTRY_LOCK, cross_process_file_lock(_lock_path_for(path), timeout=10.0):
-            state, entries, retired, active_uses, error = _read_registry_payload_unlocked(path)
-            if state in ("corrupt", "unreadable"):
-                return False, None, f"session registry {state}: {error}"
-            if key in retired:
-                return False, None, "session was retired by bridge-gc"
-            allowed = key in entries
-            if not allowed and fallback_checker is not None:
-                try:
-                    allowed = bool(fallback_checker())
-                except Exception:  # noqa: BLE001
-                    allowed = False
-            if not allowed:
-                return False, None, "not_authorized"
+        with _REGISTRY_LOCK:
+            if local_key in _LOCAL_UNCERTAIN_SESSIONS:
+                return False, None, "a previous use has unverified process exit"
+            with cross_process_file_lock(_lock_path_for(path), timeout=10.0):
+                state, entries, retired, active_uses, error = _read_registry_payload_unlocked(path)
+                if state in ("corrupt", "unreadable"):
+                    return False, None, f"session registry {state}: {error}"
+                if key in retired:
+                    return False, None, "session was retired by bridge-gc"
+                if any(meta.get("uncertain_exit") for meta in active_uses.get(key, {}).values()):
+                    return False, None, "a previous use has unverified process exit"
+                if active_uses.get(key):
+                    return False, None, "session is already in active use"
+                allowed = key in entries
+                if not allowed and fallback_checker is not None:
+                    try:
+                        allowed = bool(fallback_checker())
+                    except Exception:  # noqa: BLE001
+                        allowed = False
+                if not allowed:
+                    return False, None, "not_authorized"
 
-            token = secrets.token_hex(8)
-            pid = os.getpid()
-            active_uses.setdefault(key, {})[token] = {
-                "pid": pid,
-                "sig": get_process_start_signature(pid),
-                "ts": _utc_now(),
-            }
-            _write_registry_payload_unlocked(path, entries, retired, active_uses)
-            return True, token, None
+                token = secrets.token_hex(8)
+                pid = os.getpid()
+                active_uses.setdefault(key, {})[token] = {
+                    "pid": pid,
+                    "sig": get_process_start_signature(pid),
+                    "ts": _utc_now(),
+                    "requires_verified_exit": True,
+                }
+                _write_registry_payload_unlocked(path, entries, retired, active_uses)
+                return True, token, None
     except (OSError, TimeoutError) as exc:
         return False, None, f"failed to lock session registry: {exc}"
 
@@ -323,26 +339,51 @@ def release_bridge_session_use(
     session_id: str,
     lease_token: str | None,
     *,
+    uncertain_exit: bool = False,
     registry_path: Path | None = None,
-) -> None:
+) -> bool:
     """Release an active-use lease acquired by `authorize_and_acquire_bridge_session`."""
     if not lease_token:
-        return
+        return True
     path = registry_path or default_registry_path()
     key = _registry_key(backend, session_id)
+    local_key = (normalize_dir_key(path), key)
+
+    def _record_local_uncertain() -> None:
+        if uncertain_exit:
+            with _REGISTRY_LOCK:
+                _LOCAL_UNCERTAIN_SESSIONS.add(local_key)
+
     try:
         with _REGISTRY_LOCK, cross_process_file_lock(_lock_path_for(path), timeout=10.0):
             state, entries, retired, active_uses, _err = _read_registry_payload_unlocked(path)
             if state != "ok":
-                return
+                _record_local_uncertain()
+                if uncertain_exit:
+                    print(
+                        f"[agent-bridge] warning: failed to mark uncertain_exit for {key} (registry {state})",
+                        file=sys.stderr,
+                    )
+                return False
             bucket = active_uses.get(key)
-            if isinstance(bucket, dict) and lease_token in bucket:
+            if not isinstance(bucket, dict) or lease_token not in bucket:
+                _record_local_uncertain()
+                return False
+            if uncertain_exit:
+                bucket[lease_token]["uncertain_exit"] = True
+            else:
                 bucket.pop(lease_token, None)
-                if not bucket:
-                    active_uses.pop(key, None)
-                _write_registry_payload_unlocked(path, entries, retired, active_uses)
-    except (OSError, TimeoutError):
-        return
+            if not bucket:
+                active_uses.pop(key, None)
+            _write_registry_payload_unlocked(path, entries, retired, active_uses)
+            return True
+    except (OSError, TimeoutError) as exc:
+        _record_local_uncertain()
+        print(
+            f"[agent-bridge] warning: failed to update active session lease for {key}: {exc}",
+            file=sys.stderr,
+        )
+        return False
 
 
 def record_bridge_session(
@@ -390,10 +431,10 @@ def record_bridge_session(
                     f"[agent-bridge] refusing to overwrite {state} session registry {path}: {error}",
                     file=sys.stderr,
                 )
-                return fallback_entry
+                return {**fallback_entry, "persisted": False, "registration_error": error or state}
             if key in retired:
                 if not allow_unretire:
-                    return fallback_entry
+                    return {**fallback_entry, "persisted": False, "registration_error": "session was retired"}
                 retired.pop(key, None)
             existing = entries.get(key)
             if existing:
@@ -408,13 +449,17 @@ def record_bridge_session(
                 entry = dict(fallback_entry)
                 entries[key] = entry
             _write_registry_payload_unlocked(path, entries, retired, active_uses)
-            return dict(entry)
+            return {**entry, "persisted": True, "registration_error": None}
     except (OSError, TimeoutError) as exc:
         print(
             f"[agent-bridge] warning: failed to persist session registry {path}: {exc}",
             file=sys.stderr,
         )
-        return fallback_entry
+        return {**fallback_entry, "persisted": False, "registration_error": str(exc)}
+
+
+class SessionStoreError(RuntimeError):
+    """Session ownership could not be determined from persistent storage."""
 
 
 def get_bridge_session(
@@ -426,13 +471,13 @@ def get_bridge_session(
     path = registry_path or default_registry_path()
     try:
         with _REGISTRY_LOCK, cross_process_file_lock(_lock_path_for(path), timeout=5.0):
-            state, entries, _retired, _active, _err = _read_registry_payload_unlocked(path)
-            if state != "ok":
-                return None
+            state, entries, _retired, _active, err = _read_registry_payload_unlocked(path)
+            if state not in ("ok", "missing"):
+                raise SessionStoreError(f"session registry {state}: {err}")
             found = entries.get(_registry_key(backend, session_id))
             return dict(found) if isinstance(found, dict) else None
-    except (OSError, TimeoutError):
-        return None
+    except OSError as exc:
+        raise SessionStoreError(f"session registry unreadable: {exc}") from exc
 
 
 def is_bridge_session(
@@ -454,12 +499,12 @@ def is_retired_bridge_session(
     path = registry_path or default_registry_path()
     try:
         with _REGISTRY_LOCK, cross_process_file_lock(_lock_path_for(path), timeout=5.0):
-            state, _entries, retired, _active, _err = _read_registry_payload_unlocked(path)
-            if state != "ok":
-                return False
+            state, _entries, retired, _active, err = _read_registry_payload_unlocked(path)
+            if state not in ("ok", "missing"):
+                raise SessionStoreError(f"session registry {state}: {err}")
             return _registry_key(backend, session_id) in retired
-    except (OSError, TimeoutError):
-        return False
+    except OSError as exc:
+        raise SessionStoreError(f"session registry unreadable: {exc}") from exc
 
 
 def list_bridge_sessions(
@@ -472,11 +517,11 @@ def list_bridge_sessions(
     path = registry_path or default_registry_path()
     try:
         with _REGISTRY_LOCK, cross_process_file_lock(_lock_path_for(path), timeout=5.0):
-            state, entries, _retired, _active, _err = _read_registry_payload_unlocked(path)
-            if state != "ok":
-                return []
-    except (OSError, TimeoutError):
-        return []
+            state, entries, _retired, _active, err = _read_registry_payload_unlocked(path)
+            if state not in ("ok", "missing"):
+                raise SessionStoreError(f"session registry {state}: {err}")
+    except OSError as exc:
+        raise SessionStoreError(f"session registry unreadable: {exc}") from exc
     results: list[dict[str, Any]] = []
     for item in entries.values():
         if not isinstance(item, dict) or item.get("backend") != backend:

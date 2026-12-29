@@ -76,8 +76,8 @@ def get_max_concurrency(env: Mapping[str, str] | None = None) -> int:
 def check_recursion_guard(env: Mapping[str, str] | None = None) -> str | None:
     """Return an error reason if the current process is already running as a delegated subagent."""
     source = os.environ if env is None else env
-    raw_depth = source.get(CROSS_AGENT_DEPTH_ENV, "").strip()
-    if raw_depth:
+    raw_depth = source.get(CROSS_AGENT_DEPTH_ENV)
+    if raw_depth is not None:
         try:
             depth = int(raw_depth)
         except ValueError:
@@ -85,7 +85,7 @@ def check_recursion_guard(env: Mapping[str, str] | None = None) -> str | None:
                 f"Recursive delegation blocked: invalid {CROSS_AGENT_DEPTH_ENV}={raw_depth!r} "
                 "(禁止递归委派)"
             )
-        if depth >= 1:
+        if depth != 0:
             return (
                 f"Recursive delegation blocked: {CROSS_AGENT_DEPTH_ENV}={depth} "
                 "(子 Agent 禁止再次跨模型委派)"

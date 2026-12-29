@@ -15,6 +15,10 @@
   - **跨进程并发安全**：`~/.agent-bridge/sessions.json` 采用 Windows 旁路字节锁（`msvcrt.locking`）+ 唯一临时文件 `fsync` + `os.replace`，损坏或暂不可读时拒绝覆写；已 GC 退休会话写入 `retired` 集合，防止 Codex 误将其重列为桌面会话或 Agy 回退授权。
   - **SQLite WAL 审计与租约**：`~/.agent-bridge/audit.db`（支持 `AGENT_BRIDGE_AUDIT_DB` 覆盖）采用单次终态结算、后台有界队列防阻塞、敏感信息脱敏，并预留 `schema_version` / `invocation_id` / `reason_code` / `workflow_run_id` / `parent_invocation_id` 关联字段。
 
+## 平台与进程树安全边界
+- **Windows（生产支持）**：子进程以挂起状态创建并立即绑定不可脱离的 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），可对整棵进程树提供可验证退出证明；写任务（`worker` / `execute + allow_write`）与只读续聊均受完整保护。
+- **POSIX（显式降级边界）**：非 Windows 平台仅能通过 `os.killpg` 追踪原始进程组，无法阻止或证明通过 `setsid()` / `setpgid()` 脱离进程组的后台孙进程已退出；因此写入工作树任务在非 Windows 上会被直接拒绝，只读续聊（`resume` / `agy_continue`）按进程组尽力而为（best-effort）降级运行。
+
 ## 常用运维命令（位于 `.venv\Scripts\`）
 
 ```powershell

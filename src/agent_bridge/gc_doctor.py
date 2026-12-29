@@ -12,6 +12,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -23,6 +24,7 @@ from typing import Any
 
 from agent_bridge.agy_launcher import ensure_default_agy_bin
 from agent_bridge.audit import (
+    LeaseStoreError,
     default_audit_db_path,
     get_active_session_ids_from_leases,
     list_worktree_leases,
@@ -47,11 +49,11 @@ from agent_bridge.sessions import (
 from agent_bridge.worktree import (
     WorktreeError,
     _run_git,
-    get_branch_oid,
     get_git_common_dir,
     get_git_root,
     get_head_commit,
     has_reparse_point_in_chain,
+    is_direct_branch,
     list_registered_git_worktrees,
     safe_delete_branch_if_matches,
 )
@@ -258,7 +260,12 @@ def run_doctor(
 
     reg_info = inspect_session_registry(registry_path)
     audit_summary = summarize_audit(days=30, recent_limit=5, db_path=db_path)
-    leases = list_worktree_leases(db_path=db_path)
+    lease_error = None
+    try:
+        leases = list_worktree_leases(db_path=db_path)
+    except LeaseStoreError as exc:
+        lease_error = str(exc)
+        leases = []
 
     lease_counts: dict[str, int] = {}
     tracked_paths: set[str] = set()
@@ -279,10 +286,11 @@ def run_doctor(
 
     scan_roots = [Path(p).expanduser().resolve() for p in sorted(candidate_root_strs) if p]
     repo_checks = [_inspect_repo_head(Path(p).expanduser().resolve()) for p in (roots or [str(Path.cwd())])]
-    untracked = _discover_untracked_worktrees(scan_roots, tracked_paths)
+    untracked = _discover_untracked_worktrees(scan_roots, tracked_paths) if lease_error is None else []
 
     ok = (
-        codex_err is None
+        lease_error is None
+        and codex_err is None
         and agy_err is None
         and git_err is None
         and reg_info.get("state") in ("ok", "missing")
@@ -320,7 +328,9 @@ def run_doctor(
             "calls_last_30d": audit_summary["total_calls"],
         },
         "worktree_leases": {
-            "total": len(leases),
+            "ok": lease_error is None,
+            "error": lease_error,
+            "total": len(leases) if lease_error is None else None,
             "by_state": lease_counts,
         },
         "untracked_worktrees": untracked,
@@ -352,11 +362,11 @@ def _evaluate_lease_for_gc(
         )
         if alive is not False:
             return False, "owner_process_alive_or_uncertain"
-        if updated_dt > cutoff:
-            return False, "within_grace_window"
-        return True, "dead_owner_stale_lease"
+        return False, "owner_dead_process_tree_unverified"
 
     if state in _ELIGIBLE_TERMINAL_STATES:
+        if not lease.get("verified_exit_protocol"):
+            return False, "legacy_process_tree_unverified"
         if updated_dt > cutoff:
             return False, "within_grace_window"
         return True, f"stale_{state}"
@@ -441,95 +451,66 @@ def _cleanup_single_lease(
         )
         return outcome
 
-    if dry_run:
-        outcome["details"].append(
-            f"would remove worktree (exists={wt_path.exists()}, registered={wt_registered})"
-        )
-        if any(branch.startswith(pfx) for pfx in _SAFE_BRANCH_PREFIXES) and not branch_used_elsewhere:
-            oid = get_branch_oid(repo_root, branch)
-            if oid and oid == approved_oid:
-                outcome["details"].append(f"would conditionally delete {branch_ref}@{approved_oid[:12]}")
-            elif oid:
-                outcome["warnings"].append(
-                    f"branch {branch} OID {oid[:12]} != approved {approved_oid[:12]}; would preserve"
-                )
-        if patch_path and patch_path.is_file() and state in _PATCH_DELETABLE_STATES:
-            outcome["details"].append(f"would delete patch {patch_path.name}")
+    def preserve(reason: str) -> dict[str, Any]:
+        outcome["action"] = "partial" if outcome["details"] and not dry_run else "skipped"
+        outcome["warnings"].append(reason)
         return outcome
 
-    # 4. Safe worktree removal: normal `git worktree remove` ONLY (no --force, no rmtree)
-    worktree_removed_or_absent = not wt_path.exists()
-    if wt_path.exists():
-        if not wt_registered:
-            outcome["action"] = "skipped"
-            outcome["warnings"].append(
-                "directory exists on disk but is not registered in `git worktree list`; skipping unsafe rmtree"
-            )
-            return outcome
-        try:
-            proc = _run_git(["worktree", "remove", str(wt_path)], cwd=repo_root)
-        except WorktreeError as exc:
-            outcome["action"] = "skipped"
-            outcome["warnings"].append(f"git worktree remove failed: {exc}")
-            return outcome
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "git worktree remove failed").strip()
-            outcome["action"] = "skipped"
-            outcome["warnings"].append(
-                f"git worktree remove refused (dirty/locked/in-use; branch & patch preserved): {err}"
-            )
-            return outcome
-        worktree_removed_or_absent = not wt_path.exists()
-        outcome["details"].append("removed git worktree cleanly")
+    if not branch.startswith(_SAFE_BRANCH_PREFIXES) or branch_used_elsewhere or not is_direct_branch(repo_root, branch):
+        return preserve("unexpected branch or branch checked out elsewhere")
+    if wt_path.exists() != wt_registered:
+        return preserve("worktree directory and Git registration disagree")
+    # Distinguish an absent ref from a repository/command failure, even on retry.
+    ref = _run_git(["rev-parse", "--verify", "--quiet", branch_ref], cwd=repo_root)
+    if ref.returncode not in (0, 1):
+        return preserve("could not inspect approved branch")
+    oid = ref.stdout.strip() if ref.returncode == 0 else None
+    if (wt_registered or oid) and oid != approved_oid:
+        return preserve("branch OID differs from approved OID")
+    if wt_registered:
+        if get_head_commit(wt_path) != approved_oid:
+            return preserve("worktree HEAD differs from approved OID")
+        status = _run_git(["status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all",
+                           "--ignore-submodules=none"], cwd=wt_path, binary=True)
+        flags = _run_git(["ls-files", "-v", "-z"], cwd=wt_path, binary=True)
+        if status.returncode or status.stdout or flags.returncode or any(
+            item and not item.startswith(b"H ") for item in flags.stdout.split(b"\x00")
+        ):
+            return preserve("worktree dirty or unreadable; branch and patch preserved")
 
-    # 5. Conditional branch deletion ONLY when worktree is gone AND ref matches approved_oid
-    branch_clean = True
-    if (
-        worktree_removed_or_absent
-        and not branch_used_elsewhere
-        and any(branch.startswith(pfx) for pfx in _SAFE_BRANCH_PREFIXES)
-    ):
-        current_oid = get_branch_oid(repo_root, branch)
-        if current_oid is not None:
-            if current_oid == approved_oid:
-                ok, msg = safe_delete_branch_if_matches(repo_root, branch, approved_oid)
-                if ok:
-                    outcome["details"].append(msg)
-                else:
-                    branch_clean = False
-                    outcome["warnings"].append(f"branch preserved (retryable): {msg}")
-            else:
-                branch_clean = False
-                outcome["warnings"].append(
-                    f"branch {branch} OID ({current_oid[:12]}) does not match approved OID ({approved_oid[:12]}); preserved"
-                )
-    elif branch_used_elsewhere:
-        branch_clean = False
-        outcome["warnings"].append(f"branch {branch} is checked out by another worktree; preserved")
-
-    # 6. Patch deletion ONLY when worktree is gone AND lease was applied/discarded/no_changes
-    patch_clean = True
-    if (
-        worktree_removed_or_absent
-        and patch_path is not None
-        and patch_path.is_file()
-        and state in _PATCH_DELETABLE_STATES
-    ):
+    def verified_patch() -> bool:
+        if patch_path is None:
+            return False
         if has_reparse_point_in_chain(patch_path, container=container_root):
-            patch_clean = False
-            outcome["warnings"].append("patch path failed containment/reparse check; preserved")
-        else:
-            try:
-                patch_path.unlink()
-                outcome["details"].append(f"deleted patch {patch_path.name}")
-            except OSError as exc:
-                patch_clean = False
-                outcome["warnings"].append(f"patch unlink failed (retryable): {exc}")
+            raise WorktreeError("patch failed containment/reparse check")
+        try:
+            patch_bytes = patch_path.read_bytes()
+        except FileNotFoundError:
+            return False
+        if state not in _PATCH_DELETABLE_STATES or hashlib.sha256(patch_bytes).hexdigest() != lease.get("patch_sha256"):
+            raise WorktreeError("patch has no matching approved digest; preserved")
+        return True
 
-    # Only mark cleaned when ALL required cleanup steps succeeded with zero residual warnings!
-    if not (worktree_removed_or_absent and branch_clean and patch_clean):
-        outcome["action"] = "skipped"
-
+    try:
+        delete_patch = verified_patch()
+        if dry_run:
+            outcome["details"].append(f"verified worktree={wt_registered}, branch={bool(oid)}, patch={delete_patch}")
+            return outcome
+        if wt_registered:
+            proc = _run_git(["worktree", "remove", str(wt_path)], cwd=repo_root)
+            if proc.returncode:
+                return preserve(f"git worktree remove refused: {proc.stderr.strip()}")
+            outcome["details"].append("removed verified clean worktree")
+        if oid:
+            ok, message = safe_delete_branch_if_matches(repo_root, branch, approved_oid)
+            if not ok:
+                return preserve(message)
+            outcome["details"].append(message)
+        if delete_patch and verified_patch():
+            patch_path.unlink()
+            outcome["details"].append("removed verified patch")
+    except (OSError, WorktreeError) as exc:
+        return preserve(str(exc))
     return outcome
 
 
@@ -554,11 +535,17 @@ def run_gc(
     skipped_leases: list[dict[str, Any]] = []
     tracked_paths: set[str] = set()
     leases: list[dict[str, Any]] = []
-    lock_error: str | None = None
+    gc_error: str | None = None
+    session_result: dict[str, Any] = {"ok": False, "state": "not_run", "dry_run": dry_run,
+                                      "pruned": [], "candidates": [], "remaining": None}
 
     try:
         with worktree_resource_lock(target_db, timeout=10.0):
+            reg_info = inspect_session_registry(target_reg)
+            if reg_info["state"] not in ("ok", "missing"):
+                raise LeaseStoreError(f"session registry {reg_info['state']}: {reg_info.get('error')}")
             leases = list_worktree_leases(db_path=target_db)
+            active_sids = get_active_session_ids_from_leases(db_path=target_db)
             # Index all non-cleaned leases by normalized resource path and (common_dir, branch)
             # so an older stale lease can NEVER delete a worktree/branch superseded by a newer lease.
             non_cleaned_by_path: dict[str, list[dict[str, Any]]] = {}
@@ -630,27 +617,28 @@ def run_gc(
                 item_res = _cleanup_single_lease(lease, dry_run=dry_run)
                 item_res["eligibility_reason"] = reason
                 worktree_results.append(item_res)
+                if item_res["action"] == "partial":
+                    raise WorktreeError("; ".join(item_res["warnings"]))
                 if not dry_run and item_res["action"] == "cleaned":
-                    update_worktree_lease(
+                    if not update_worktree_lease(
                         lease["lease_id"],
                         state="cleaned",
                         expected_states=(str(lease["state"]),),
                         db_path=target_db,
-                    )
-    except (OSError, TimeoutError) as exc:
-        lock_error = f"failed to acquire worktree resource lock: {exc}"
-
-    active_sids = get_active_session_ids_from_leases(db_path=target_db)
-    session_result = prune_expired_bridge_sessions(
-        max_age_days=session_days,
-        dry_run=dry_run,
-        active_session_ids=active_sids,
-        now=current_time,
-        registry_path=target_reg,
-    )
+                    ):
+                        item_res["action"] = "partial"
+                        item_res["warnings"].append("resources removed; cleaned state could not be persisted")
+                        raise LeaseStoreError(item_res["warnings"][-1])
+            session_result = prune_expired_bridge_sessions(
+                max_age_days=session_days, dry_run=dry_run, active_session_ids=active_sids,
+                now=current_time, registry_path=target_reg,
+            )
+    except (LeaseStoreError, WorktreeError, OSError) as exc:
+        gc_error = str(exc)
+        session_result["error"] = gc_error
 
     audit_result: dict[str, Any] | None = None
-    if prune_audit_days is not None:
+    if prune_audit_days is not None and gc_error is None and session_result["ok"]:
         audit_result = prune_audit_events(
             older_than_days=prune_audit_days,
             dry_run=dry_run,
@@ -667,19 +655,19 @@ def run_gc(
     reg_info = inspect_session_registry(target_reg)
     scan_root_strs.update(reg_info.get("known_cwds") or [])
     scan_roots = [Path(p).expanduser().resolve() for p in sorted(scan_root_strs) if p]
-    untracked = _discover_untracked_worktrees(scan_roots, tracked_paths)
+    untracked = _discover_untracked_worktrees(scan_roots, tracked_paths) if gc_error is None else []
 
     cleaned_wt = [r for r in worktree_results if r["action"] == "cleaned"]
     candidate_wt = [r for r in worktree_results if r["action"] == "dry_run_candidate"]
-    skipped_wt = [r for r in worktree_results if r["action"] == "skipped"]
+    skipped_wt = [r for r in worktree_results if r["action"] in ("skipped", "partial")]
 
     return {
         "ok": (
-            lock_error is None
+            gc_error is None
             and bool(session_result.get("ok", True))
             and (audit_result is None or bool(audit_result.get("ok", True)))
         ),
-        "error": lock_error,
+        "error": gc_error,
         "dry_run": dry_run,
         "worktree_hours": worktree_hours,
         "session_days": session_days,

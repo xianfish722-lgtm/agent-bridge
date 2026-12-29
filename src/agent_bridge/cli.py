@@ -79,7 +79,10 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
         f"calls_30d={db['calls_last_30d']} path={strip_control_chars(str(db['path']))}"
     )
     leases = report["worktree_leases"]
-    print(f"Worktree Leases: total={leases['total']} by_state={leases['by_state']}")
+    if leases.get("error"):
+        print(f"Worktree leases unreadable: {strip_control_chars(str(leases['error']))}")
+    else:
+        print(f"Worktree Leases: total={leases['total']} by_state={leases['by_state']}")
 
     untracked = report.get("untracked_worktrees") or []
     print(f"Untracked Legacy Worktrees: {len(untracked)}")
@@ -252,12 +255,13 @@ def _add_doctor_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_gc_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--apply",
         action="store_true",
         help="Perform verified deletions. Without --apply, runs in safe --dry-run preview mode.",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview eligible cleanup candidates without deleting anything (default).",

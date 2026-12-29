@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -23,15 +24,17 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal, TextIO
 
 import anyio
 from mcp.server.fastmcp import FastMCP
 
 from agent_bridge.audit import (
+    LeaseStoreError,
     get_worktree_lease,
     make_worktree_lease_id,
     new_invocation_id,
@@ -46,12 +49,11 @@ from agent_bridge.guards import (
     check_recursion_guard,
     get_max_concurrency,
     is_write_enabled,
-    kill_process_tree,
-    process_group_kwargs,
 )
+from agent_bridge.owned_process import OwnedProcess, ProcessOwnershipError, supports_full_tree_ownership
 from agent_bridge.sessions import (
+    SessionStoreError,
     authorize_and_acquire_bridge_session,
-    is_bridge_session,
     list_codex_sessions_for_project,
     make_label_hint,
     record_bridge_session,
@@ -65,7 +67,6 @@ from agent_bridge.worktree import (
     check_file_scope,
     collect_worktree_changes,
     create_isolated_worktree,
-    get_branch_oid,
     get_git_common_dir,
     get_git_root,
     remove_isolated_worktree,
@@ -77,9 +78,11 @@ READ_ONLY_ROLES: frozenset[str] = frozenset({"explorer", "web_researcher", "revi
 VALID_SESSION_MODES: frozenset[str] = frozenset({"ephemeral", "new", "resume", "fork"})
 
 _MAX_EVENTS_KEPT = 200
+_MAX_JSONL_LINE_CHARS = 4 * 1024 * 1024
 _MAX_STDERR_CHARS = 8_000
 _MAX_OUTPUT_CHARS = 32_000
 _POLL_SLEEP_S = 0.05
+_IO_DRAIN_TIMEOUT_S = 5.0
 
 
 def _utc_now() -> str:
@@ -236,58 +239,101 @@ def parse_codex_jsonl_line(line: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _event_error_message(event: dict[str, Any]) -> str | None:
+    error = event.get("error")
+    nested = error.get("message") if isinstance(error, dict) else error
+    for message in (event.get("message"), nested):
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    return None
+
+
+@dataclass
+class _CodexEventState:
+    """Track the execution outcome across the full JSONL stream."""
+
+    thread_id: str | None = None
+    fallback_session_id: str | None = None
+    output: str = ""
+    turn_in_progress: bool = False
+    turn_completed: bool = False
+    turn_error: str | None = None
+    stream_error: str | None = None
+
+    @property
+    def session_id(self) -> str | None:
+        return self.thread_id or self.fallback_session_id
+
+    @property
+    def error(self) -> str | None:
+        return self.turn_error or self.stream_error
+
+    def observe_session_id(self, event: dict[str, Any]) -> None:
+        thread_id = event.get("thread_id")
+        if self.thread_id is None and event.get("type") == "thread.started":
+            if isinstance(thread_id, str) and thread_id.strip():
+                self.thread_id = thread_id.strip()
+        if self.session_id is None:
+            for value in (thread_id, event.get("session_id")):
+                if isinstance(value, str) and value.strip():
+                    self.fallback_session_id = value.strip()
+                    break
+
+    def observe(self, event: dict[str, Any]) -> None:
+        self.observe_session_id(event)
+        event_type = str(event.get("type", ""))
+        if event_type == "turn.started":
+            self.turn_in_progress = True
+            self.turn_completed = False
+        elif event_type == "turn.completed":
+            self.turn_in_progress = False
+            self.turn_completed = True
+            # A retry can emit a top-level error before a successful completion.
+            self.stream_error = None
+        elif event_type == "turn.failed":
+            self.turn_in_progress = False
+            self.turn_completed = False
+            self.turn_error = (
+                self.turn_error or _event_error_message(event) or self.stream_error or "codex emitted turn.failed"
+            )
+        elif event_type == "error":
+            self.stream_error = self.stream_error or _event_error_message(event) or "codex emitted an error event"
+
+        if event_type in {"item.started", "item.updated"}:
+            return
+        item = event.get("item")
+        if isinstance(item, dict) and str(item.get("type")) in {"agent_message", "assistant_message", "message"}:
+            message = item.get("text")
+            if isinstance(message, str) and message.strip():
+                self.output = message.strip()
+            elif isinstance(item.get("content"), list):
+                parts = [
+                    str(part["text"])
+                    for part in item["content"]
+                    if isinstance(part, dict) and part.get("text")
+                ]
+                if joined := "\n".join(parts).strip():
+                    self.output = joined
+
+        message = event.get("text")
+        if event_type in {"agent_message", "assistant"} and isinstance(message, str) and message.strip():
+            self.output = message.strip()
+
+
 def extract_session_id_from_events(events: list[dict[str, Any]]) -> str | None:
     """Extract persisted thread/session UUID from Codex `--json` JSONL events."""
+    state = _CodexEventState()
     for event in events:
-        if event.get("type") == "thread.started":
-            tid = event.get("thread_id")
-            if isinstance(tid, str) and tid.strip():
-                return tid.strip()
-        for key in ("thread_id", "session_id"):
-            val = event.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
+        state.observe_session_id(event)
+    return state.session_id
 
 
 def extract_text_from_events(events: list[dict[str, Any]]) -> tuple[str, str | None]:
     """Extract final assistant text and any reported error from Codex `--json` JSONL events."""
-    assistant_texts: list[str] = []
-    errors: list[str] = []
-
+    state = _CodexEventState()
     for event in events:
-        etype = str(event.get("type", ""))
-        if etype in {"error", "turn.failed"}:
-            msg = event.get("message")
-            if not msg and isinstance(event.get("error"), dict):
-                msg = event["error"].get("message")
-            if msg:
-                errors.append(str(msg))
-            continue
-
-        item = event.get("item")
-        if isinstance(item, dict):
-            item_type = str(item.get("type", ""))
-            if item_type in {"agent_message", "assistant_message", "message"}:
-                text = item.get("text")
-                if isinstance(text, str) and text.strip():
-                    assistant_texts.append(text.strip())
-                elif isinstance(item.get("content"), list):
-                    parts = [
-                        str(part.get("text", ""))
-                        for part in item["content"]
-                        if isinstance(part, dict) and part.get("text")
-                    ]
-                    joined = "\n".join(parts).strip()
-                    if joined:
-                        assistant_texts.append(joined)
-
-        if isinstance(event.get("text"), str) and etype in {"agent_message", "assistant"}:
-            assistant_texts.append(event["text"].strip())
-
-    final_text = assistant_texts[-1] if assistant_texts else ""
-    first_error = errors[0] if errors else None
-    return final_text, first_error
+        state.observe(event)
+    return state.output, state.error
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -308,6 +354,8 @@ class CodexJob:
     session_mode: SessionMode = "ephemeral"
     requested_session_id: str | None = None
     session_id: str | None = None
+    session_persisted: bool | None = None
+    session_warning: str | None = None
     label_hint: str = ""
     status: str = "running"
     phase: str = "starting"
@@ -330,6 +378,7 @@ class CodexJob:
     worker_made_commits: bool = False
     diff_collected: bool = False
     lease_id: str | None = None
+    worktree_settled: bool = False
     session_use_token: str | None = None
     resource_op_active: bool = False
     applied_at: str | None = None
@@ -347,7 +396,7 @@ class CodexJob:
             "cwd": self.cwd,
             "model": self.model,
             "session_mode": self.session_mode,
-            "session_id": self.session_id,
+            "session_id": self.session_id if self.session_persisted is not False else None,
             "status": self.status,
             "phase": self.phase,
             "started_at": self.started_at,
@@ -358,6 +407,9 @@ class CodexJob:
             "last_event_type": last_event_type,
             "error": self.error,
         }
+        if self.session_persisted is not None:
+            payload["session_persisted"] = self.session_persisted
+            payload["session_warning"] = self.session_warning
         if self.worktree is not None:
             payload["worktree_path"] = str(self.worktree.worktree_path)
             payload["worktree_branch"] = self.worktree.branch
@@ -370,7 +422,7 @@ class CodexJob:
             "role": self.role,
             "cwd": self.cwd,
             "session_mode": self.session_mode,
-            "session_id": self.session_id,
+            "session_id": self.session_id if self.session_persisted is not False else None,
             "status": self.status,
             "exit_code": self.exit_code,
             "output": _truncate(self.output, _MAX_OUTPUT_CHARS),
@@ -379,6 +431,9 @@ class CodexJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
+        if self.session_persisted is not None:
+            payload["session_persisted"] = self.session_persisted
+            payload["session_warning"] = self.session_warning
         if self.session_mode == "fork" and self.requested_session_id:
             payload["forked_from"] = self.requested_session_id
         if self.worktree is not None:
@@ -447,15 +502,6 @@ class CodexSupervisor:
             sid_err = validate_session_id(session_id or "")
             if sid_err:
                 return None, None, None, f"session_mode={session_mode!r}: {sid_err}"
-            if session_mode == "resume" and not is_bridge_session("codex", (session_id or "").strip()):
-                return (
-                    None,
-                    None,
-                    None,
-                    f"Plan A protects desktop main conversations from direct resume: session_id "
-                    f"{session_id!r} is not a bridge-owned task subsession. Use session_mode='fork' "
-                    "to inherit its context safely without mutating the desktop conversation.",
-                )
         elif session_id is not None:
             return (
                 None,
@@ -475,6 +521,8 @@ class CodexSupervisor:
                 )
             if role != "worker":
                 return None, None, None, f"Unsupported role: {role!r}"
+            if not supports_full_tree_ownership():
+                return None, None, None, "Codex worker mode requires Windows process-tree ownership"
 
         if timeout < 5 or timeout > 1800:
             return None, None, None, "timeout must be between 5 and 1800 seconds"
@@ -615,7 +663,9 @@ class CodexSupervisor:
         if role == "worker":
             assert repo_root is not None
             try:
-                common_dir = get_git_common_dir(repo_root) or (repo_root / ".git")
+                common_dir = get_git_common_dir(repo_root)
+                if common_dir is None:
+                    raise WorktreeError("cannot verify Git common directory")
                 lease_id = make_worktree_lease_id("codex", common_dir, job_id)
                 with worktree_resource_lock():
                     worktree_info = create_isolated_worktree(repo_root, job_id)
@@ -813,7 +863,7 @@ class CodexSupervisor:
             job = self._jobs.get(job_id)
             if job is None:
                 return {"success": False, "error": f"job_id not found: {job_id!r}"}
-            if job.status != "running":
+            if job.status != "running" or job.phase == "finalizing":
                 return {
                     "success": True,
                     "job_id": job_id,
@@ -866,72 +916,58 @@ class CodexSupervisor:
                     "error": f"job was already cleaned up at {job.cleaned_at}",
                 }
             if not job.patch_path:
+                if job.worker_made_commits:
+                    return {
+                        "success": False,
+                        "job_id": job_id,
+                        "error": (
+                            "worker created commits with no net file diff to apply; inspect the isolated "
+                            "worktree/branch manually or call codex_cleanup to discard it"
+                        ),
+                    }
                 return {
                     "success": False,
                     "job_id": job_id,
                     "error": "worker run produced no file changes to apply",
                 }
             job.resource_op_active = True
-            repo_root = job.worktree.repo_root
-            patch_path = Path(job.patch_path)
-            worktree_info = job.worktree
+            info = job.worktree
             lease_id = job.lease_id
-
+        result = {"success": False, "job_id": job_id, "applied": False, "cleaned": False}
         try:
             with worktree_resource_lock():
-                ok, msg = apply_patch_to_repo(repo_root, patch_path)
+                lease = get_worktree_lease(lease_id) if lease_id else None
+                if not job.worktree_settled or not lease or lease["state"] != "awaiting_review":
+                    raise LeaseStoreError("apply requires verified process exit and an awaiting_review lease")
+                if not info.reviewed_head or lease.get("patch_sha256") != info.reviewed_patch_sha256:
+                    raise WorktreeError("reviewed patch identity is missing or inconsistent")
+                ok, msg = apply_patch_to_repo(info)
                 if not ok:
-                    return {"success": False, "job_id": job_id, "error": msg}
-
-                applied_at = _utc_now()
-                approved_oid = get_branch_oid(repo_root, worktree_info.branch) or worktree_info.base_commit
+                    raise WorktreeError(msg)
                 with self._lock:
-                    job.applied_at = applied_at
-
-                cleanup_detail: str | None = None
-                cleaned_now = False
+                    job.applied_at = _utc_now()
+                result.update(applied=True, applied_at=job.applied_at, repo_root=str(info.repo_root),
+                              changed_files=list(job.changed_files), message=msg)
+                if not update_worktree_lease(lease_id, state="applied", expected_states=("awaiting_review",),
+                                             approved_delete_oid=info.reviewed_head):
+                    raise LeaseStoreError("patch applied but applied lease state could not be persisted")
                 if cleanup:
-                    clean_ok, clean_msg = remove_isolated_worktree(worktree_info)
-                    cleanup_detail = clean_msg
-                    cleaned_now = clean_ok
-                    if clean_ok:
-                        with self._lock:
-                            job.cleaned_at = _utc_now()
-                        if lease_id:
-                            update_worktree_lease(
-                                lease_id,
-                                state="cleaned",
-                                expected_states=("awaiting_review", "no_changes", "applied"),
-                                approved_delete_oid=approved_oid,
-                            )
-                    elif lease_id:
-                        update_worktree_lease(
-                            lease_id,
-                            state="applied",
-                            expected_states=("awaiting_review", "no_changes"),
-                            approved_delete_oid=approved_oid,
-                        )
-                elif lease_id:
-                    update_worktree_lease(
-                        lease_id,
-                        state="applied",
-                        expected_states=("awaiting_review", "no_changes"),
-                        approved_delete_oid=approved_oid,
-                    )
-
-                return {
-                    "success": True,
-                    "job_id": job_id,
-                    "repo_root": str(repo_root),
-                    "changed_files": list(job.changed_files),
-                    "applied_at": applied_at,
-                    "message": msg,
-                    "cleaned": cleaned_now,
-                    "cleanup_detail": cleanup_detail,
-                }
+                    ok, detail = remove_isolated_worktree(info)
+                    result["cleanup_detail"] = detail
+                    if not ok:
+                        raise WorktreeError(detail)
+                    with self._lock:
+                        job.cleaned_at = _utc_now()
+                    result["cleaned"] = True
+                    if not update_worktree_lease(lease_id, state="cleaned", expected_states=("applied",)):
+                        raise LeaseStoreError("resources removed but cleaned lease state could not be persisted")
+                result["success"] = True
+        except (LeaseStoreError, WorktreeError, OSError) as exc:
+            result["error"] = str(exc)
         finally:
             with self._lock:
                 job.resource_op_active = False
+        return result
 
     def cleanup_job(self, job_id: str) -> dict[str, Any]:
         """Remove a worker job's isolated worktree, temporary branch, and patch artifact."""
@@ -963,50 +999,27 @@ class CodexSupervisor:
             lease_id = job.lease_id
 
         try:
-            _CLEANUP_ALLOWED_STATES = frozenset(
-                {
-                    "awaiting_review",
-                    "applied",
-                    "discarded",
-                    "no_changes",
-                    "failed",
-                    "cancelled",
-                    "timed_out",
-                    "blocked",
-                    "cleaned",
-                }
-            )
             with worktree_resource_lock():
-                if lease_id:
-                    current_lease = get_worktree_lease(lease_id)
-                    lease_state = current_lease.get("state") if isinstance(current_lease, dict) else None
-                    if current_lease is None or lease_state not in _CLEANUP_ALLOWED_STATES:
-                        return {
-                            "success": False,
-                            "job_id": job_id,
-                            "cleaned": False,
-                            "error": (
-                                f"refusing cleanup: worktree lease {lease_id!r} is missing, unreadable, "
-                                f"or in protected state={lease_state!r}"
-                            ),
-                        }
-                approved_oid = get_branch_oid(worktree_info.repo_root, worktree_info.branch) or worktree_info.base_commit
+                lease = get_worktree_lease(lease_id) if lease_id else None
+                state = lease.get("state") if lease else None
+                if state == "cleaned" or job.cleaned_at is not None:
+                    return {"success": state == "cleaned", "job_id": job_id, "cleaned": False,
+                            "message": "resources already removed", "lease_state": state}
+                if not job.worktree_settled or state not in {
+                    "awaiting_review", "applied", "discarded", "no_changes",
+                    "failed", "cancelled", "timed_out", "blocked",
+                }:
+                    raise LeaseStoreError(f"lease missing, unreadable, or protected: state={state!r}")
                 ok, detail = remove_isolated_worktree(worktree_info)
-                if ok:
-                    with self._lock:
-                        job.cleaned_at = _utc_now()
-                    if lease_id:
-                        update_worktree_lease(
-                            lease_id,
-                            state="cleaned",
-                            approved_delete_oid=approved_oid,
-                        )
-                return {
-                    "success": ok,
-                    "job_id": job_id,
-                    "cleaned": ok,
-                    "message": detail,
-                }
+                if not ok:
+                    raise WorktreeError(detail)
+                with self._lock:
+                    job.cleaned_at = _utc_now()
+                persisted = update_worktree_lease(lease_id, state="cleaned", expected_states=(state,))
+                return {"success": persisted, "job_id": job_id, "cleaned": True, "message": detail,
+                        "error": None if persisted else "resources removed but cannot persist cleaned lease state"}
+        except (OSError, WorktreeError, LeaseStoreError) as exc:
+            return {"success": False, "job_id": job_id, "cleaned": job.cleaned_at is not None, "error": str(exc)}
         finally:
             with self._lock:
                 job.resource_op_active = False
@@ -1019,9 +1032,83 @@ class CodexSupervisor:
         full_prompt: str,
         sandbox: str,
     ) -> None:
-        stdout_lines: list[str] = []
-        stderr_chunks: list[str] = []
-        proc: subprocess.Popen[str] | None = None
+        event_state = _CodexEventState()
+        exit_code: int | None = None
+        raw_stdout = ""
+        raw_stderr = ""
+        final_output = ""
+        io_errors: list[str] = []
+        oversized_json_event = False
+        io_finished = threading.Event()
+        cancelled = False
+        timed_out = False
+        process_exit_verified = True
+        term_status = "failed"
+        command_error: str | None = None
+        scope_block_error: str | None = None
+        session_persisted: bool | None = None
+        session_warning: str | None = None
+
+        def read_stdout(stream: TextIO) -> None:
+            nonlocal raw_stdout, oversized_json_event
+            max_line = _MAX_JSONL_LINE_CHARS
+            with stream:
+                while not io_finished.is_set():
+                    line = stream.readline(max_line + 1)
+                    if not line:
+                        break
+                    if len(line) > max_line:
+                        oversized_json = line.lstrip().startswith("{")
+                        while not line.endswith("\n") and not io_finished.is_set():
+                            line = stream.readline(max_line + 1)
+                            if not line:
+                                break
+                        if oversized_json:
+                            with self._lock:
+                                oversized_json_event = True
+                        continue
+                    parsed = parse_codex_jsonl_line(line)
+                    with self._lock:
+                        if io_finished.is_set():
+                            break
+                        if parsed is None:
+                            remaining = _MAX_OUTPUT_CHARS - len(raw_stdout)
+                            if remaining > 0 and not line.lstrip().startswith("{"):
+                                raw_stdout += line[:remaining]
+                            continue
+                        event_state.observe(parsed)
+                        if len(job.events) < _MAX_EVENTS_KEPT:
+                            job.events.append(parsed)
+                        if event_state.session_id is not None:
+                            job.session_id = event_state.session_id
+
+        def read_stderr(stream: TextIO) -> None:
+            nonlocal raw_stderr
+            with stream:
+                while not io_finished.is_set():
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    with self._lock:
+                        raw_stderr = (raw_stderr + chunk)[-_MAX_STDERR_CHARS:]
+
+        def write_stdin(stream: TextIO) -> None:
+            try:
+                with stream:
+                    stream.write(full_prompt)
+            except BrokenPipeError:
+                pass
+            except OSError as exc:
+                if exc.errno not in (errno.EPIPE, errno.EINVAL):
+                    raise
+
+        def transfer_pipe(name: str, stream: TextIO, transfer: Callable[[TextIO], None]) -> None:
+            try:
+                transfer(stream)
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    io_errors.append(f"codex {name} transfer failed: {exc}")
+
         try:
             with tempfile.TemporaryDirectory(prefix="codex-bridge-") as tmp_dir:
                 last_msg_path = Path(tmp_dir) / "last_message.txt"
@@ -1040,117 +1127,96 @@ class CodexSupervisor:
                 with self._lock:
                     job.phase = "running"
 
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=str(run_cwd),
-                    env=child_env,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    **process_group_kwargs(),
-                )
-                with self._lock:
-                    job.pid = proc.pid
-
-                assert proc.stdin is not None
-                try:
-                    proc.stdin.write(full_prompt)
-                except BrokenPipeError:
-                    pass
-                finally:
+                if job.cancel_event.is_set():
+                    cancelled = True
+                else:
+                    deadline = time.monotonic() + job.timeout
+                    proc = OwnedProcess(
+                        argv,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        cwd=str(run_cwd),
+                        env=child_env,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                    process_exit_verified = False
+                    transfers: list[threading.Thread] = []
+                    pipes = (
+                        ("stdout", proc.stdout, read_stdout),
+                        ("stderr", proc.stderr, read_stderr),
+                        ("stdin", proc.stdin, write_stdin),
+                    )
                     try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
+                        with self._lock:
+                            job.pid = proc.pid
 
-                def _read_stdout() -> None:
-                    assert proc is not None and proc.stdout is not None
-                    for line in proc.stdout:
-                        stdout_lines.append(line)
-                        parsed = parse_codex_jsonl_line(line)
-                        if parsed is not None:
+                        for name, stream, transfer in pipes:
+                            assert stream is not None
+                            thread = threading.Thread(
+                                target=transfer_pipe, args=(name, stream, transfer), daemon=True,
+                            )
+                            thread.start()
+                            transfers.append(thread)
+
+                        while proc.poll() is None:
+                            if job.cancel_event.is_set():
+                                cancelled = True
+                                break
+                            if time.monotonic() >= deadline:
+                                timed_out = True
+                                break
+                            job.cancel_event.wait(min(_POLL_SLEEP_S, max(0, deadline - time.monotonic())))
+                    finally:
+                        try:
+                            # The root can exit while a descendant still holds the pipes or writes the worktree.
+                            process_exit_verified = proc.terminate_tree()
+                            exit_code = proc.poll()
+                        finally:
+                            proc.close_tree()
+                            for _, stream, _ in pipes[len(transfers):]:
+                                if stream is not None:
+                                    with suppress(OSError):
+                                        stream.close()
+                            io_deadline = time.monotonic() + _IO_DRAIN_TIMEOUT_S
+                            for thread in transfers:
+                                thread.join(timeout=max(0, io_deadline - time.monotonic()))
                             with self._lock:
-                                if len(job.events) < _MAX_EVENTS_KEPT:
-                                    job.events.append(parsed)
-                                if job.session_id is None and parsed.get("type") == "thread.started":
-                                    tid = parsed.get("thread_id")
-                                    if isinstance(tid, str) and tid.strip():
-                                        job.session_id = tid.strip()
-
-                def _read_stderr() -> None:
-                    assert proc is not None and proc.stderr is not None
-                    for chunk in proc.stderr:
-                        stderr_chunks.append(chunk)
-
-                t_out = threading.Thread(target=_read_stdout, daemon=True)
-                t_err = threading.Thread(target=_read_stderr, daemon=True)
-                t_out.start()
-                t_err.start()
-
-                deadline = time.monotonic() + job.timeout
-                timed_out = False
-                cancelled = False
-                process_exit_verified = True
-                while proc.poll() is None:
-                    if job.cancel_event.is_set():
-                        cancelled = True
-                        process_exit_verified = kill_process_tree(proc.pid)
-                        break
-                    if time.monotonic() >= deadline:
-                        timed_out = True
-                        process_exit_verified = kill_process_tree(proc.pid)
-                        break
-                    time.sleep(_POLL_SLEEP_S)
-
-                t_out.join(timeout=5)
-                t_err.join(timeout=5)
-                exit_code = proc.poll()
-                if exit_code is None:
-                    process_exit_verified = kill_process_tree(proc.pid)
-                    exit_code = proc.poll()
+                                io_finished.set()
+                                if any(thread.is_alive() for thread in transfers):
+                                    io_errors.append("codex pipes did not close after process cleanup")
 
                 file_output = ""
                 if last_msg_path.is_file():
                     try:
                         file_output = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
                     except OSError:
-                        file_output = ""
+                        pass
 
-                event_output, event_error = extract_text_from_events(job.events)
-                extracted_sid = extract_session_id_from_events(job.events)
-                if extracted_sid:
-                    with self._lock:
-                        job.session_id = extracted_sid
+                with self._lock:
+                    final_output = file_output or event_state.output or (raw_stdout.strip() if not job.events else "")
+                    command_error = event_state.error or (io_errors[0] if io_errors else None)
+                    stderr = raw_stderr.strip()
 
-                raw_stderr = "".join(stderr_chunks).strip()
-                raw_stdout = "".join(stdout_lines).strip()
-                final_output = file_output or event_output or (raw_stdout if not job.events else "")
+                if command_error is None:
+                    if exit_code != 0:
+                        command_error = stderr[-1000:] or f"codex exited with code {exit_code}"
+                    elif event_state.turn_in_progress:
+                        command_error = "codex exited without a terminal turn event"
+                    elif oversized_json_event and not (event_state.turn_completed and final_output):
+                        command_error = "codex emitted a JSONL event exceeding the size limit"
+                    elif not final_output:
+                        command_error = "codex returned no assistant output"
 
-                # Phase 2B: register persisted bridge-owned task session (new / resume / fork)
                 if (
-                    exit_code == 0
-                    and not event_error
+                    job.worktree is not None
+                    and process_exit_verified
                     and not cancelled
+                    and not job.cancel_event.is_set()
                     and not timed_out
-                    and job.session_mode in ("new", "resume", "fork")
-                    and job.session_id
                 ):
-                    record_bridge_session(
-                        backend="codex",
-                        session_id=job.session_id,
-                        cwd=job.cwd,
-                        role=job.role,
-                        origin="bridge_fork" if job.session_mode == "fork" else "bridge",
-                        source_session_id=job.requested_session_id if job.session_mode == "fork" else None,
-                        label=job.label_hint,
-                    )
-
-                # Phase 2A: collect worktree diff & enforce file scope before finalizing
-                scope_block_error: str | None = None
-                if job.worktree is not None and not cancelled and not timed_out:
                     with self._lock:
                         job.phase = "collecting-diff"
                     diff_info = collect_worktree_changes(job.worktree)
@@ -1175,96 +1241,105 @@ class CodexSupervisor:
                             parts.append(f"modified files outside allowed_files: {', '.join(outside)}")
                         scope_block_error = "Worker file scope violation — " + "; ".join(parts)
 
-                if cancelled or job.cancel_event.is_set():
-                    term_status = "cancelled"
-                    term_error: str | None = "job cancelled"
-                elif timed_out:
-                    term_status = "timed_out"
-                    term_error = f"codex timed out after {job.timeout}s"
-                elif scope_block_error:
-                    term_status = "blocked"
-                    term_error = scope_block_error
-                elif exit_code == 0 and not event_error:
-                    term_status = "completed"
-                    term_error = None
-                else:
-                    term_status = "failed"
-                    term_error = event_error or raw_stderr[-1000:] or f"codex exited with code {exit_code}"
-
-                # Update worktree lease under shared resource lock BEFORE publishing terminal job.status
-                if job.worktree is not None and job.lease_id:
-                    with worktree_resource_lock():
-                        approved_oid: str | None = None
-                        if not process_exit_verified:
-                            lease_state = "uncertain_exit"
-                        elif term_status == "completed" and job.patch_path:
-                            lease_state = "awaiting_review"
-                        elif term_status == "completed":
-                            lease_state = "no_changes"
-                            approved_oid = (
-                                get_branch_oid(job.worktree.repo_root, job.worktree.branch)
-                                or job.worktree.base_commit
-                            )
-                        elif term_status in ("blocked", "cancelled", "timed_out", "failed"):
-                            lease_state = term_status
-                        else:
-                            lease_state = "failed"
-                        update_worktree_lease(
-                            job.lease_id,
-                            state=lease_state,
-                            expected_states=("creating", "running"),
-                            approved_delete_oid=approved_oid,
-                            patch_path=job.patch_path,
-                            session_id=job.session_id,
-                        )
-
-                with self._lock:
-                    job.exit_code = exit_code
-                    job.stderr_tail = raw_stderr[-_MAX_STDERR_CHARS:]
-                    job.output = final_output
-                    job.status = term_status
-                    job.phase = term_status
-                    job.error = term_error
-                    job.finished_at = _utc_now()
         except Exception as exc:  # noqa: BLE001
-            if job.worktree is not None and job.lease_id:
+            if isinstance(exc, ProcessOwnershipError):
+                process_exit_verified = False
+            command_error = str(exc)
+
+        with self._lock:
+            job.phase = "finalizing"
+            cancelled = cancelled or job.cancel_event.is_set()
+
+        term_error = command_error
+        if cancelled:
+            term_status = "cancelled"
+            term_error = "job cancelled"
+        elif timed_out:
+            term_status = "timed_out"
+            term_error = f"codex timed out after {job.timeout}s"
+        elif scope_block_error:
+            term_status = "blocked"
+            term_error = scope_block_error
+        elif command_error is None and process_exit_verified:
+            term_status = "completed"
+
+        if not process_exit_verified:
+            message = "codex process tree exit could not be verified"
+            term_error = f"{term_error}. {message}" if term_error else message
+
+        worktree_settled = False
+        if job.worktree is not None and job.lease_id:
+            approved_oid: str | None = None
+            if not process_exit_verified:
+                lease_state = "uncertain_exit"
+            elif term_status == "completed":
+                has_unreviewed_commits = bool(
+                    job.worker_made_commits
+                    or (job.worktree.reviewed_head and job.worktree.reviewed_head != job.worktree.base_commit)
+                )
+                if job.patch_path or has_unreviewed_commits:
+                    lease_state = "awaiting_review"
+                    approved_oid = None
+                else:
+                    lease_state = "no_changes"
+                    approved_oid = job.worktree.reviewed_head or job.worktree.base_commit
+            else:
+                lease_state = term_status
+
+            try:
+                with worktree_resource_lock():
+                    lease_updated = update_worktree_lease(
+                        job.lease_id,
+                        state=lease_state,
+                        expected_states=("creating", "running"),
+                        approved_delete_oid=approved_oid,
+                        patch_path=job.patch_path,
+                        patch_sha256=job.worktree.reviewed_patch_sha256,
+                        session_id=job.session_id,
+                    )
+            except Exception:  # noqa: BLE001
+                lease_updated = False
+            worktree_settled = lease_updated and process_exit_verified
+            if not lease_updated:
+                message = "worktree lease could not be finalized; apply and cleanup are blocked"
+                term_error = f"{term_error}. {message}" if term_error else message
+                if term_status == "completed":
+                    term_status = "failed"
+
+        if term_status == "completed" and job.session_mode in ("new", "resume", "fork"):
+            session_persisted = False
+            if job.session_id:
                 try:
-                    with worktree_resource_lock():
-                        update_worktree_lease(
-                            job.lease_id,
-                            state="failed",
-                            expected_states=("creating", "running"),
-                            session_id=job.session_id,
-                        )
-                except Exception:  # noqa: BLE001
-                    pass
+                    registration = record_bridge_session(
+                        backend="codex",
+                        session_id=job.session_id,
+                        cwd=job.cwd,
+                        role=job.role,
+                        origin="bridge_fork" if job.session_mode == "fork" else "bridge",
+                        source_session_id=job.requested_session_id if job.session_mode == "fork" else None,
+                        label=job.label_hint,
+                    )
+                    session_persisted = registration["persisted"] is True
+                    if not session_persisted:
+                        session_warning = registration.get("registration_error") or "session registration failed"
+                except Exception as exc:  # noqa: BLE001
+                    session_warning = f"session registration failed: {exc}"
+            else:
+                session_warning = "codex did not report a session ID; the session cannot be resumed"
+
+        try:
             with self._lock:
-                job.status = "failed"
-                job.phase = "failed"
-                job.error = str(exc)
+                job.exit_code = exit_code
+                job.stderr_tail = raw_stderr.strip()
+                job.output = final_output
+                job.worktree_settled = worktree_settled
+                job.session_persisted = session_persisted
+                job.session_warning = session_warning
+                job.status = term_status
+                job.phase = term_status
+                job.error = term_error
                 job.finished_at = _utc_now()
-        finally:
-            if proc is not None and proc.poll() is None:
-                verified = kill_process_tree(proc.pid)
-                if not verified and job.worktree is not None and job.lease_id:
-                    try:
-                        with worktree_resource_lock():
-                            update_worktree_lease(
-                                job.lease_id,
-                                state="uncertain_exit",
-                                expected_states=("creating", "running", "cancelled", "timed_out", "failed"),
-                            )
-                    except Exception:  # noqa: BLE001
-                        pass
-            self._slots.release()
-            if job.session_use_token and job.requested_session_id:
-                release_bridge_session_use("codex", job.requested_session_id, job.session_use_token)
-            with self._lock:
-                final_status = job.status
-                final_error = job.error
-                final_sid = job.session_id
-                final_changed = list(job.changed_files) if job.diff_collected else None
-                final_changed_count = len(job.changed_files) if job.diff_collected else None
+
             record_audit_event(
                 invocation_id=job.invocation_id,
                 direction="agy->codex",
@@ -1274,16 +1349,21 @@ class CodexSupervisor:
                 cwd=job.cwd,
                 model=job.model,
                 session_mode=job.session_mode,
-                session_id=final_sid,
-                session_reused=(job.session_mode == "resume" and final_status == "completed"),
-                status=final_status,
+                session_id=job.session_id,
+                session_reused=(job.session_mode == "resume" and term_status == "completed"),
+                status=term_status,
                 duration_sec=time.monotonic() - job.started_mono,
                 write_mode=(job.role == "worker"),
-                changed_files=final_changed,
-                changed_count=final_changed_count,
-                error=final_error,
+                changed_files=list(job.changed_files) if job.diff_collected else None,
+                changed_count=len(job.changed_files) if job.diff_collected else None,
+                error=term_error,
                 prompt_hint=job.label_hint,
             )
+        finally:
+            self._slots.release()
+            if job.session_use_token and job.requested_session_id:
+                release_bridge_session_use("codex", job.requested_session_id, job.session_use_token,
+                                           uncertain_exit=not process_exit_verified)
 
 
 _supervisor: CodexSupervisor | None = None
@@ -1478,11 +1558,10 @@ def codex_sessions_tool(
 ) -> dict[str, Any]:
     if limit < 1 or limit > 100:
         return {"success": False, "error": "limit must be between 1 and 100"}
-    sessions = list_codex_sessions_for_project(
-        cwd=cwd,
-        include_desktop=include_desktop,
-        limit=limit,
-    )
+    try:
+        sessions = list_codex_sessions_for_project(cwd=cwd, include_desktop=include_desktop, limit=limit)
+    except SessionStoreError as exc:
+        return {"success": False, "error": str(exc)}
     return {
         "success": True,
         "cwd_filter": cwd,

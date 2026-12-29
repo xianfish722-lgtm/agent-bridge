@@ -56,6 +56,7 @@ def sanitize_event_for_export(event: dict[str, Any], *, include_raw: bool = Fals
         return row
     row["cwd"] = _mask_cwd(row.get("cwd"))
     row["session_id"] = _mask_session_id(row.get("session_id"))
+    row["error"] = None
     row["prompt_hint"] = None
     if row.get("changed_files") is not None:
         row["changed_files"] = [Path(str(p)).name for p in row["changed_files"]]
@@ -87,9 +88,8 @@ def sanitize_health_for_export(health: dict[str, Any] | None, *, include_raw: bo
     for name, info in (health.get("binaries") or {}).items():
         binaries[name] = {
             "ok": bool(info.get("ok")),
-            "version": info.get("version"),
+            "version": info.get("version") if info.get("ok") else None,
             "is_native_exe": info.get("is_native_exe"),
-            "error": info.get("error"),
         }
     ws = health.get("write_switches") or {}
     return {
@@ -105,7 +105,8 @@ def sanitize_health_for_export(health: dict[str, Any] | None, *, include_raw: bo
             "total": (health.get("session_registry") or {}).get("total", 0),
             "retired_count": (health.get("session_registry") or {}).get("retired_count", 0),
         },
-        "worktree_leases": health.get("worktree_leases") or {},
+        "worktree_leases": {key: (health.get("worktree_leases") or {}).get(key)
+                           for key in ("total", "by_state")},
         "untracked_worktrees_count": len(health.get("untracked_worktrees") or []),
     }
 

@@ -45,6 +45,8 @@ def test_recursion_guard_blocks_depth_and_agy_child() -> None:
     assert check_recursion_guard({CROSS_AGENT_DEPTH_ENV: "0"}) is None
     assert check_recursion_guard({CROSS_AGENT_DEPTH_ENV: "1"}) is not None
     assert check_recursion_guard({CROSS_AGENT_DEPTH_ENV: "2"}) is not None
+    for invalid_depth in ("-1", "invalid", " "):
+        assert check_recursion_guard({CROSS_AGENT_DEPTH_ENV: invalid_depth}) is not None
     assert check_recursion_guard({AGY_CHILD_MARKER_ENV: "1"}) is not None
 
 
@@ -560,7 +562,7 @@ def test_phase2a_agy_launcher_enforces_worktree_and_accept_edits(
     assert async_non_git.success is False
     assert "requires a Git repository" in (async_non_git.error or "")
 
-    # Real Git repo with worktree=True MUST be allowed AND add `.agy-mcp/` to `.git/info/exclude`
+    # Authorizing worktree=True is read-only. Exclude belongs to actual worktree creation.
     policy = agy_safety_mod.SafetyPolicy()
     dec_ok = policy.gate_request(
         BridgeRequest(prompt="edit", cwd=str(repo_dir), mode="execute", allow_write=True, worktree=True),
@@ -570,7 +572,7 @@ def test_phase2a_agy_launcher_enforces_worktree_and_accept_edits(
     )
     assert dec_ok.allowed is True
     exclude_text = (repo_dir / ".git" / "info" / "exclude").read_text(encoding="utf-8")
-    assert ".agy-mcp/" in exclude_text
+    assert ".agy-mcp/" not in exclude_text
 
     # Command builder uses --mode accept-edits for write runs, --mode plan for read-only runs
     adapter = agy_adapter_mod.AgyPrintBackend(bin_override=str(tmp_path / "agy.exe"))

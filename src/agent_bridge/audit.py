@@ -35,7 +35,6 @@ from typing import Any
 from agent_bridge.guards import (
     cross_process_file_lock,
     get_process_start_signature,
-    is_process_alive,
     parse_bool_env,
     redact_sensitive_text,
 )
@@ -93,6 +92,8 @@ CREATE TABLE IF NOT EXISTS worktree_leases (
     branch TEXT NOT NULL,
     base_commit TEXT NOT NULL,
     approved_delete_oid TEXT,
+    patch_sha256 TEXT,
+    verified_exit_protocol INTEGER NOT NULL DEFAULT 0,
     patch_path TEXT,
     owner_pid INTEGER NOT NULL,
     owner_start_sig TEXT,
@@ -229,6 +230,10 @@ def _ensure_schema_initialized(db_path: Path) -> None:
                 cols = {row[1] for row in conn.execute("PRAGMA table_info(worktree_leases)").fetchall()}
                 if "approved_delete_oid" not in cols:
                     conn.execute("ALTER TABLE worktree_leases ADD COLUMN approved_delete_oid TEXT")
+                if "verified_exit_protocol" not in cols:
+                    conn.execute("ALTER TABLE worktree_leases ADD COLUMN verified_exit_protocol INTEGER NOT NULL DEFAULT 0")
+                if "patch_sha256" not in cols:
+                    conn.execute("ALTER TABLE worktree_leases ADD COLUMN patch_sha256 TEXT")
                 conn.commit()
             finally:
                 conn.close()
@@ -239,7 +244,7 @@ def _connect(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     if not readonly:
         _ensure_schema_initialized(db_path)
     if readonly:
-        uri = f"file:{db_path.as_posix()}?mode=ro"
+        uri = db_path.resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=10.0)
     else:
         conn = sqlite3.connect(str(db_path), timeout=10.0)
@@ -511,6 +516,7 @@ def register_worktree_lease(
     patch_path: Path | str | None = None,
     session_id: str | None = None,
     approved_delete_oid: str | None = None,
+    patch_sha256: str | None = None,
     state: str = "creating",
     owner_pid: int | None = None,
     owner_start_sig: str | None = None,
@@ -522,6 +528,8 @@ def register_worktree_lease(
     sig = owner_start_sig if owner_start_sig is not None else get_process_start_signature(pid)
     now = _utc_now()
     try:
+        if patch_sha256 is None and patch_path and state in ("applied", "discarded") and Path(patch_path).is_file():
+            patch_sha256 = hashlib.sha256(Path(patch_path).read_bytes()).hexdigest()
         conn = _connect(target_db, readonly=False)
         try:
             conn.execute(
@@ -529,9 +537,9 @@ def register_worktree_lease(
                 INSERT INTO worktree_leases (
                     lease_id, backend, job_id, repo_root, git_common_dir,
                     worktree_path, container_root, branch, base_commit,
-                    approved_delete_oid, patch_path, owner_pid, owner_start_sig,
-                    state, created_at, updated_at, session_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    approved_delete_oid, patch_path, patch_sha256, owner_pid, owner_start_sig,
+                    state, created_at, updated_at, session_id, verified_exit_protocol
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """,
                 (
                     lease_id,
@@ -545,6 +553,7 @@ def register_worktree_lease(
                     base_commit,
                     approved_delete_oid,
                     str(patch_path) if patch_path else None,
+                    patch_sha256,
                     int(pid),
                     sig,
                     state,
@@ -568,6 +577,7 @@ def update_worktree_lease(
     state: str,
     expected_states: tuple[str, ...] | None = None,
     approved_delete_oid: str | None = None,
+    patch_sha256: str | None = None,
     patch_path: Path | str | None = None,
     session_id: str | None = None,
     db_path: Path | None = None,
@@ -585,6 +595,7 @@ def update_worktree_lease(
             params: list[Any] = [
                 state,
                 approved_delete_oid,
+                patch_sha256,
                 str(patch_path) if patch_path else None,
                 session_id,
                 now,
@@ -600,6 +611,7 @@ def update_worktree_lease(
                 UPDATE worktree_leases
                 SET state = ?,
                     approved_delete_oid = COALESCE(?, approved_delete_oid),
+                    patch_sha256 = COALESCE(?, patch_sha256),
                     patch_path = COALESCE(?, patch_path),
                     session_id = COALESCE(?, session_id),
                     updated_at = ?
@@ -616,65 +628,50 @@ def update_worktree_lease(
         return False
 
 
+class LeaseStoreError(RuntimeError):
+    """Lease protection could not be read from persistent storage."""
+
+
+def _read_lease_rows(db_path: Path, sql: str, params: tuple[str, ...]) -> list[dict[str, Any]]:
+    try:
+        db_path.stat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise LeaseStoreError(f"cannot inspect lease database: {exc}") from exc
+    try:
+        with contextlib.closing(_connect(db_path, readonly=True)) as conn:
+            cursor = conn.execute(sql, params)
+            required = {"lease_id", "backend", "repo_root", "git_common_dir", "worktree_path", "container_root",
+                        "branch", "base_commit", "owner_pid", "state", "created_at", "updated_at", "session_id"}
+            if not required.issubset(col[0] for col in cursor.description):
+                raise LeaseStoreError("incomplete worktree lease schema")
+            return [dict(row) for row in cursor]
+    except (sqlite3.Error, OSError) as exc:
+        raise LeaseStoreError(f"cannot read worktree leases: {exc}") from exc
+
+
 def get_worktree_lease(lease_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
-    target_db = db_path or default_audit_db_path()
-    if not target_db.is_file():
-        return None
-    try:
-        conn = _connect(target_db, readonly=True)
-    except sqlite3.Error:
-        return None
-    try:
-        row = conn.execute("SELECT * FROM worktree_leases WHERE lease_id = ?", (lease_id,)).fetchone()
-        return dict(row) if row is not None else None
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
+    rows = _read_lease_rows(db_path or default_audit_db_path(),
+                            "SELECT * FROM worktree_leases WHERE lease_id = ?", (lease_id,))
+    return rows[0] if rows else None
 
 
 def list_worktree_leases(
-    *,
-    states: tuple[str, ...] | None = None,
-    db_path: Path | None = None,
+    *, states: tuple[str, ...] | None = None, db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    target_db = db_path or default_audit_db_path()
-    if not target_db.is_file():
-        return []
-    try:
-        conn = _connect(target_db, readonly=True)
-    except sqlite3.Error:
-        return []
-    try:
-        if states:
-            placeholders = ",".join("?" for _ in states)
-            rows = conn.execute(
-                f"SELECT * FROM worktree_leases WHERE state IN ({placeholders}) ORDER BY updated_at DESC",
-                states,
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM worktree_leases ORDER BY updated_at DESC"
-            ).fetchall()
-        return [dict(r) for r in rows]
-    except sqlite3.Error:
-        return []
-    finally:
-        conn.close()
+    where = f" WHERE state IN ({','.join('?' for _ in states)})" if states else ""
+    return _read_lease_rows(db_path or default_audit_db_path(),
+                            f"SELECT * FROM worktree_leases{where} ORDER BY updated_at DESC", states or ())
 
 
 def get_active_session_ids_from_leases(db_path: Path | None = None) -> set[str]:
-    """Return scoped `<backend>:<session_id>` keys referenced by live running/creating/uncertain leases."""
-    active: set[str] = set()
-    for lease in list_worktree_leases(states=("creating", "running", "uncertain_exit"), db_path=db_path):
-        sid = lease.get("session_id")
-        backend = lease.get("backend")
-        if not sid or not backend:
-            continue
-        alive = is_process_alive(int(lease.get("owner_pid") or 0), lease.get("owner_start_sig"))
-        if alive is not False or lease.get("state") == "uncertain_exit":
-            active.add(f"{backend}:{sid}")
-    return active
+    released = {"awaiting_review", "applied", "discarded", "no_changes", "cancelled", "timed_out", "failed", "blocked"}
+    return {
+        f"{row['backend']}:{row['session_id']}" for row in list_worktree_leases(db_path=db_path)
+        if row.get("session_id") and row["state"] != "cleaned"
+        and (row["state"] not in released or not row.get("verified_exit_protocol"))
+    }
 
 
 # ---------------------------------------------------------------------------
