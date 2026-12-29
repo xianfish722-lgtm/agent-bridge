@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import importlib.metadata
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -77,6 +79,7 @@ from agent_bridge.worktree import (
 )
 
 REMOVED_ADMIN_TOOLS: tuple[str, ...] = ("agy_install_skill", "agy_purge")
+SUPPORTED_AGY_MCP_VERSION = "0.1.9"
 
 _PATCHED = False
 _SHARED_CAP: int = 2
@@ -121,16 +124,25 @@ def get_shared_slots() -> threading.Semaphore:
 
 
 def ensure_default_agy_bin(env: dict[str, str] | None = None) -> str | None:
-    """Default AGY_BIN to the standard Windows user install path when unset."""
+    """Resolve AGY_BIN from explicit env, default Windows install path, or PATH fallback."""
     target = os.environ if env is None else env
-    if target.get("AGY_BIN"):
-        return target["AGY_BIN"]
+    explicit = target.get("AGY_BIN", "").strip()
+    if explicit:
+        return explicit
     local_app_data = target.get("LOCALAPPDATA")
     if local_app_data:
         candidate = Path(local_app_data) / "agy" / "bin" / "agy.exe"
         if candidate.is_file():
             target["AGY_BIN"] = str(candidate)
             return str(candidate)
+    path_env = target.get("PATH")
+    candidates = ("agy.exe", "agy") if os.name == "nt" else ("agy",)
+    for name in candidates:
+        found = shutil.which(name, path=path_env)
+        if found:
+            resolved = str(Path(found).resolve())
+            target["AGY_BIN"] = resolved
+            return resolved
     return None
 
 
@@ -617,6 +629,57 @@ def _wrap_async_start_tool(tool_fn: Any, agy_server_mod: Any) -> Any:
     return _wrapped
 
 
+def _verify_agy_mcp_compatibility(
+    *,
+    agy_adapter_mod: Any,
+    agy_bridge_mod: Any,
+    agy_safety_mod: Any,
+    agy_server_mod: Any,
+    agy_supervisor_mod: Any,
+    agy_worktree_mod: Any,
+) -> str:
+    """Fail closed if installed `agy-mcp` version or required patch hooks do not match."""
+    installed_version: str | None = None
+    try:
+        installed_version = importlib.metadata.version("agy-mcp")
+    except importlib.metadata.PackageNotFoundError:
+        import agy_mcp
+
+        raw_ver = getattr(agy_mcp, "__version__", None)
+        installed_version = str(raw_ver).strip() if raw_ver else None
+
+    if installed_version != SUPPORTED_AGY_MCP_VERSION:
+        raise RuntimeError(
+            f"Unsupported agy-mcp version {installed_version!r}; "
+            f"agent-bridge requires exact agy-mcp=={SUPPORTED_AGY_MCP_VERSION} "
+            "to keep runtime safety hooks intact."
+        )
+
+    required_targets: tuple[tuple[str, Any, str], ...] = (
+        ("agy_mcp.adapters.agy", agy_adapter_mod, "_shutdown_cascade"),
+        ("agy_mcp.bridge", agy_bridge_mod, "_select_backend"),
+        ("agy_mcp.supervisor.Supervisor", agy_supervisor_mod.Supervisor, "_finalize"),
+        ("agy_mcp.supervisor.Supervisor", agy_supervisor_mod.Supervisor, "_start_reserved"),
+        ("agy_mcp.supervisor.Supervisor", agy_supervisor_mod.Supervisor, "_run_job"),
+        ("agy_mcp.server", agy_server_mod, "_bridge_run"),
+        ("agy_mcp.server", agy_server_mod, "_build_request"),
+        ("agy_mcp.server", agy_server_mod, "_ensure_adapters"),
+        ("agy_mcp.safety.SafetyPolicy", agy_safety_mod.SafetyPolicy, "gate_request"),
+        ("agy_mcp.worktree", agy_worktree_mod, "create_worktree"),
+    )
+    missing = [
+        f"{label}.{attr}"
+        for label, obj, attr in required_targets
+        if not hasattr(obj, attr)
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Incompatible agy-mcp=={installed_version} layout; missing required patch target(s): "
+            + ", ".join(missing)
+        )
+    return installed_version
+
+
 def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
     """Patch `agy_mcp` runtime concurrency, AGY_BIN resolution, recursion guard, Phase 1/2A/2B & audit hooks."""
     global _PATCHED, _SHARED_CAP, _SHARED_SLOTS
@@ -629,6 +692,15 @@ def apply_agy_mcp_patches(max_concurrency: int | None = None) -> dict[str, Any]:
     import agy_mcp.server as agy_server_mod
     import agy_mcp.supervisor as agy_supervisor_mod
     import agy_mcp.worktree as agy_worktree_mod
+
+    _verify_agy_mcp_compatibility(
+        agy_adapter_mod=agy_adapter_mod,
+        agy_bridge_mod=agy_bridge_mod,
+        agy_safety_mod=agy_safety_mod,
+        agy_server_mod=agy_server_mod,
+        agy_supervisor_mod=agy_supervisor_mod,
+        agy_worktree_mod=agy_worktree_mod,
+    )
 
     cap = max_concurrency if max_concurrency is not None else get_max_concurrency()
     _SHARED_CAP = cap

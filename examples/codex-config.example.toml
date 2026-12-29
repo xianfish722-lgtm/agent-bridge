@@ -1,0 +1,10 @@
+# Append to ~/.codex/config.toml (use forward slashes or double backslashes in TOML strings).
+# Keep AGENT_BRIDGE_ENABLE_WRITE = "0" for read-only mode, or set to "1" to allow isolated git worktree writes.
+
+[mcp_servers.agy-bridge]
+command = "C:\\path\\to\\agent-bridge\\.venv\\Scripts\\agent-bridge-agy.exe"
+args = []
+
+[mcp_servers.agy-bridge.env]
+AGENT_BRIDGE_MAX_CONCURRENCY = "2"
+AGENT_BRIDGE_ENABLE_WRITE = "0"

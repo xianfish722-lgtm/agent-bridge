@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,8 @@ from agent_bridge.audit import (
 from agent_bridge.codex_mcp import resolve_native_codex_bin
 from agent_bridge.guards import (
     ENABLE_WRITE_ENV,
+    HARD_MAX_CONCURRENCY,
+    MAX_CONCURRENCY_ENV,
     is_process_alive,
     is_write_enabled,
     parse_bool_env,
@@ -63,6 +66,127 @@ _ELIGIBLE_TERMINAL_STATES: frozenset[str] = frozenset(
     {"applied", "discarded", "no_changes", "failed", "cancelled", "timed_out", "blocked"}
 )
 _PATCH_DELETABLE_STATES: frozenset[str] = frozenset({"applied", "discarded", "no_changes"})
+AGY_MCP_CONFIG_ENV = "AGENT_BRIDGE_AGY_MCP_CONFIG"
+
+
+def _resolve_agy_mcp_config_path(explicit: Path | None = None) -> Path:
+    """Locate Antigravity `mcp_config.json` via explicit arg, env override, or standard paths."""
+    if explicit is not None:
+        return explicit
+    env_override = os.environ.get(AGY_MCP_CONFIG_ENV, "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    candidates = (
+        Path.home() / ".gemini" / "config" / "mcp_config.json",
+        Path.home() / ".gemini" / "antigravity" / "mcp_config.json",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def _resolve_codex_config_path(explicit: Path | None = None) -> Path:
+    """Locate Codex `config.toml` respecting `CODEX_HOME`."""
+    if explicit is not None:
+        return explicit
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if codex_home:
+        return Path(codex_home).expanduser() / "config.toml"
+    return Path.home() / ".codex" / "config.toml"
+
+
+def _locate_bridge_script(name: str) -> str:
+    """Locate an installed console script alongside `sys.executable`, on PATH, or bare name."""
+    scripts_dir = Path(sys.executable).resolve().parent
+    names = (f"{name}.exe", name) if os.name == "nt" else (name,)
+    for candidate_name in names:
+        candidate = scripts_dir / candidate_name
+        if candidate.is_file():
+            return str(candidate)
+    for candidate_name in names:
+        found = shutil.which(candidate_name)
+        if found:
+            return str(Path(found).resolve())
+    return name
+
+
+def generate_init_config(
+    *,
+    enable_write: bool = False,
+    max_concurrency: int = HARD_MAX_CONCURRENCY,
+) -> dict[str, Any]:
+    """Generate copy-pasteable MCP config snippets without modifying any user config files."""
+    clamped_concurrency = max(1, min(int(max_concurrency), HARD_MAX_CONCURRENCY))
+    write_flag = "1" if enable_write else "0"
+
+    codex_bridge_cmd = _locate_bridge_script("agent-bridge-codex")
+    agy_bridge_cmd = _locate_bridge_script("agent-bridge-agy")
+    codex_bin = resolve_native_codex_bin()
+    agy_bin = ensure_default_agy_bin(dict(os.environ))
+
+    agy_env: dict[str, str] = {
+        MAX_CONCURRENCY_ENV: str(clamped_concurrency),
+        ENABLE_WRITE_ENV: write_flag,
+    }
+    if codex_bin:
+        agy_env["CODEX_BIN"] = codex_bin
+
+    codex_env: dict[str, str] = {
+        MAX_CONCURRENCY_ENV: str(clamped_concurrency),
+        ENABLE_WRITE_ENV: write_flag,
+    }
+    if agy_bin:
+        codex_env["AGY_BIN"] = agy_bin
+
+    antigravity_snippet_dict: dict[str, Any] = {
+        "mcpServers": {
+            "codex-bridge": {
+                "command": codex_bridge_cmd,
+                "args": [],
+                "env": agy_env,
+            }
+        }
+    }
+    antigravity_snippet_json = json.dumps(antigravity_snippet_dict, ensure_ascii=False, indent=2)
+
+    toml_lines = [
+        "[mcp_servers.agy-bridge]",
+        f"command = {json.dumps(agy_bridge_cmd, ensure_ascii=False)}",
+        "args = []",
+        "",
+        "[mcp_servers.agy-bridge.env]",
+    ]
+    for key, val in codex_env.items():
+        toml_lines.append(f"{key} = {json.dumps(val, ensure_ascii=False)}")
+    codex_snippet_toml = "\n".join(toml_lines)
+
+    warnings: list[str] = []
+    if codex_bin is None:
+        warnings.append(
+            "Native `codex` binary was not auto-detected. Install `@openai/codex` or set `CODEX_BIN` manually."
+        )
+    if agy_bin is None:
+        warnings.append(
+            "`agy` binary was not auto-detected. Install Antigravity CLI, add it to PATH, or set `AGY_BIN` manually."
+        )
+
+    return {
+        "enable_write": bool(enable_write),
+        "max_concurrency": clamped_concurrency,
+        "antigravity_mcp_config_path": str(_resolve_agy_mcp_config_path()),
+        "codex_config_path": str(_resolve_codex_config_path()),
+        "antigravity_snippet_dict": antigravity_snippet_dict,
+        "antigravity_snippet_json": antigravity_snippet_json,
+        "codex_snippet_toml": codex_snippet_toml,
+        "detected": {
+            "codex_bridge_cmd": codex_bridge_cmd,
+            "agy_bridge_cmd": agy_bridge_cmd,
+            "codex_bin": codex_bin,
+            "agy_bin": agy_bin,
+        },
+        "warnings": warnings,
+    }
 
 
 def _parse_iso_dt(raw: Any) -> datetime | None:
@@ -245,8 +369,8 @@ def run_doctor(
     git_bin = shutil.which("git")
     git_ver, git_err = _probe_version(git_bin, ["--version"])
 
-    agy_cfg_path = agy_mcp_config_path or (Path.home() / ".gemini" / "config" / "mcp_config.json")
-    codex_cfg_path = codex_config_path or (Path.home() / ".codex" / "config.toml")
+    agy_cfg_path = _resolve_agy_mcp_config_path(agy_mcp_config_path)
+    codex_cfg_path = _resolve_codex_config_path(codex_config_path)
 
     write_switches = {
         "current_process_env": {

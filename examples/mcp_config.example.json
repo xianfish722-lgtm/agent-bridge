@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codex-bridge": {
+      "command": "C:\\path\\to\\agent-bridge\\.venv\\Scripts\\agent-bridge-codex.exe",
+      "args": [],
+      "env": {
+        "AGENT_BRIDGE_MAX_CONCURRENCY": "2",
+        "AGENT_BRIDGE_ENABLE_WRITE": "0"
+      }
+    }
+  }
+}

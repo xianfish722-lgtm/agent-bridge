@@ -5,12 +5,35 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-bridge"
 version = "0.2.0"
-description = "Windows-native thin Codex MCP bridge and tightened agy-mcp launcher with recursion/concurrency guards, SQLite WAL audit, lease-safe GC, and local dashboard."
+description = "Windows-first bidirectional Codex <-> Antigravity MCP bridge with recursion/concurrency guards, isolated git worktrees, SQLite WAL audit, lease-safe GC, and local dashboard."
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [
+    {name = "xianfish722-lgtm"},
+]
 requires-python = ">=3.11"
+keywords = ["mcp", "codex", "antigravity", "ai-agent", "git-worktree", "windows"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
 dependencies = [
     "mcp>=1.0.0",
-    "agy-mcp>=0.1.9,<0.2.0",
+    "agy-mcp==0.1.9",
 ]
+
+[project.urls]
+Homepage = "https://github.com/xianfish722-lgtm/agent-bridge"
+Repository = "https://github.com/xianfish722-lgtm/agent-bridge"
+Issues = "https://github.com/xianfish722-lgtm/agent-bridge/issues"
 
 [project.optional-dependencies]
 dev = [

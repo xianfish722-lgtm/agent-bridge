@@ -16,7 +16,7 @@ from agent_bridge.dashboard import (
     render_terminal_report,
     serve_dashboard,
 )
-from agent_bridge.gc_doctor import run_doctor, run_gc
+from agent_bridge.gc_doctor import generate_init_config, run_doctor, run_gc
 from agent_bridge.guards import strip_control_chars
 
 
@@ -145,6 +145,35 @@ def _print_gc_human(report: dict[str, Any]) -> None:
             print(f"Audit rows eligible for pruning: {aud.get('candidates', 0)}")
         else:
             print(f"Audit rows pruned: {aud.get('pruned', 0)}")
+
+
+def _handle_init_config(args: argparse.Namespace) -> int:
+    info = generate_init_config(
+        enable_write=bool(args.enable_write),
+        max_concurrency=int(args.max_concurrency),
+    )
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    mode_label = "write-enabled (isolated git worktree)" if info["enable_write"] else "read-only (recommended default)"
+    print("=== Agent Bridge Config Snippets (preview only — no files modified) ===")
+    print(f"Mode: {mode_label} | max_concurrency={info['max_concurrency']}")
+    for warning in info.get("warnings") or []:
+        print(f"Warning: {strip_control_chars(str(warning))}")
+
+    print(f"\n1) Antigravity MCP config ({info['antigravity_mcp_config_path']}):")
+    print("   Merge the `codex-bridge` entry under `mcpServers`:")
+    print(info["antigravity_snippet_json"])
+
+    print(f"\n2) Codex config ({info['codex_config_path']}):")
+    print("   Append these TOML tables:")
+    print(info["codex_snippet_toml"])
+
+    print("\nNext steps:")
+    print("  - Reload/restart Antigravity and Codex after updating their config files.")
+    print("  - Run `agent-bridge doctor` to verify binaries, config switches, and Git readiness.")
+    return 0
 
 
 def _handle_doctor(args: argparse.Namespace) -> int:
@@ -319,6 +348,24 @@ def main(argv: list[str] | None = None) -> int:
         description="Codex <-> Antigravity bridge engineering CLI (doctor, gc, stats, dashboard).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser(
+        "init-config",
+        help="Print copy-pasteable MCP config snippets without modifying any global config files.",
+    )
+    p_init.add_argument(
+        "--enable-write",
+        action="store_true",
+        help="Set AGENT_BRIDGE_ENABLE_WRITE=1 in generated snippets (default: 0 read-only).",
+    )
+    p_init.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=2,
+        help="Max concurrent calls per bridge process (clamped to 1..2; default: 2).",
+    )
+    p_init.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_init.set_defaults(func=_handle_init_config)
 
     p_doc = sub.add_parser("doctor", help="Inspect binaries, MCP configs, repos, sessions, and worktrees.")
     _add_doctor_args(p_doc)
